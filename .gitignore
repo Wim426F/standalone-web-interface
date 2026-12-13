@@ -14,3 +14,4 @@ pyapp/.venv/
 pyapp/dist/
 pyapp/.pytest_cache/
 _site/
+__pycache__/

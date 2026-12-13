@@ -206,12 +206,16 @@ const api = {
     return r.text();
   },
 
+  // { ok, status } so a refused delete (a UI file needs an admin) can say so
   async deleteFile(filename) {
-    await fetch('/edit?f=' + encodeURIComponent(filename), { method: 'DELETE' });
+    try {
+      const r = await fetch('/edit?f=' + encodeURIComponent(filename), { method: 'DELETE' });
+      return { ok: r.ok, status: r.status };
+    } catch (e) { return { ok: false, status: 0 }; }
   },
 
   async getFileList() {
-    const r = await fetch('/list');
+    const r = await fetch('/list', { cache: 'no-store' });
     return r.json();
   },
 
@@ -305,13 +309,40 @@ const Store = createContext({});
 // Parse enum string like "0=None, 1=UdcLow, 2=UdcHigh" into {0:"None", 1:"UdcLow", 2:"UdcHigh"}
 function parseEnums(unit) {
   if (!unit || typeof unit !== 'string') return null;
-  const re = /(\-?\d+)=([a-zA-Z0-9_\-\.]+)[,\s]{0,2}|([a-zA-Z0-9_\-\.]+)[,\s]{1,2}/g;
+  const re = /(\-?\d+)=([a-zA-Z0-9_\-\.\/]+)[,\s]{0,2}|([a-zA-Z0-9_\-\.\/]+)[,\s]{1,2}/g;
   const enums = {};
   let m;
   while ((m = re.exec(unit)) !== null) {
     if (m[1] !== undefined) enums[m[1]] = m[2];
   }
   return Object.keys(enums).length > 0 ? enums : null;
+}
+
+// Bitmask enums (status, pinswap, canio...) list single bits whose sum is a
+// valid value. A plain enum counts 0, 1, 2, 3... so it needs a non-power-of-
+// two key by its fourth entry; 1, 2, 4 without 3 is a bitmask. Two flags
+// alone (0=Off, 1=AC, 2=DCFC) only when a parameter's range allows both at
+// once. max: the parameter's maximum, when it has one.
+function isBitmaskEnum(enums, max) {
+  if (!enums) return false;
+  const bits = Object.keys(enums).map(Number).filter(k => k !== 0);
+  if (bits.length < 2 || bits.some(k => !(k > 0) || (k & (k - 1)) !== 0)) return false;
+  bits.sort((a, b) => a - b);
+  const m = max == null || max === '' || isNaN(max) ? null : Number(max);
+  if (m != null && m < bits[0] + bits[1]) return false;
+  return bits.length >= 3 || m != null;
+}
+
+// The flags a bitmask value has set, as labels; bits the list doesn't name
+// show as their number so nothing is hidden
+function bitmaskLabels(enums, val) {
+  let rest = Math.round(val);
+  const a = [];
+  for (const k of Object.keys(enums).map(Number).filter(k => k > 0).sort((x, y) => x - y)) {
+    if (rest & k) { a.push(enums[k]); rest &= ~k; }
+  }
+  if (rest) a.push(String(rest));
+  return a;
 }
 
 // URL breadcrumbs: every tab is bookmarkable as #tab, and the gauges tab
@@ -437,7 +468,9 @@ const DASH_METRIC_LABELS = {
   tmpm: 'Motor temp', speed: 'Motor speed', pot: 'Throttle',
 };
 
-// Spot values shown as dashboard hero metrics (max 5, configured in Settings)
+// Default figures for a Status tile whose own Figures field is empty. The
+// Settings picker that chose these is gone (each Status tile sets its own in
+// the layout editor), but a choice saved with it is still honoured
 function getDashMetrics() {
   try {
     const v = JSON.parse(localStorage.getItem('dashMetrics') || 'null');
@@ -456,14 +489,8 @@ function reducer(state, action) {
         const v = p[name];
         if (!v) return null;
         const enums = parseEnums(v.unit);
-        if (enums && enums[v.value] !== undefined) return enums[v.value];
-        // Bitmask enum (e.g. status, canio)
-        if (enums && v.value > 0) {
-          const active = [];
-          for (const k in enums) if (v.value & parseInt(k)) active.push(enums[k]);
-          if (active.length > 0) return active.join(' | ');
-        }
-        return v.value;
+        // Bitmask enums (status, canio) resolve to their set flags
+        return enums ? enumLabel(enums, v.value, v.isparam ? v.maximum : null) : v.value;
       };
       const status = getVal('status'); const opmode = getVal('opmode');
       const lasterr = getVal('lasterr'); const udc = getVal('udc'); const tmphs = getVal('tmphs');
@@ -484,18 +511,11 @@ function reducer(state, action) {
         if (!v || typeof v !== 'object') continue;
         const enums = parseEnums(v.unit);
         if (v.isparam) {
-          let display = v.value;
-          if (enums) {
-            if (enums[v.value]) display = enums[v.value];
-            else { const a = []; for (const k in enums) if (v.value & k) a.push(enums[k]); display = a.join('|'); }
-          }
-          params[name] = { ...v, display, enums };
+          const bitmask = isBitmaskEnum(enums, v.maximum);
+          const display = enums ? enumLabel(enums, v.value, v.maximum) : v.value;
+          params[name] = { ...v, display, enums, bitmask };
         } else {
-          let display = v.value;
-          if (enums) {
-            if (enums[v.value]) display = enums[v.value];
-            else { const a = []; for (const k in enums) if (v.value & k) a.push(enums[k]); display = a.join('|'); }
-          }
+          const display = enums ? enumLabel(enums, v.value) : v.value;
           spotValues[name] = { ...v, display, enums, name };
         }
       }
@@ -730,13 +750,15 @@ const OPMODE_FRIENDLY = {
   'PchFail': 'Precharge failed', 'Charge': 'Charging', 'Preheat': 'Preheating',
 };
 
-// Resolve an enum value to its display label (handles bitmask enums)
-const enumLabel = (enums, val) => {
+// Resolve an enum value to its display label: a bitmask shows its set flags
+// (UdcBelowUdcSw|MProt), any other unlisted value its number. max: a
+// parameter's maximum (see isBitmaskEnum)
+const enumLabel = (enums, val, max) => {
   if (!enums || val == null) return null;
   const k = Math.round(val);
   if (enums[k] !== undefined) return enums[k];
-  const a = [];
-  for (const key in enums) if (k & parseInt(key)) a.push(enums[key]);
+  if (!isBitmaskEnum(enums, max)) return String(k);
+  const a = bitmaskLabels(enums, k);
   return a.length ? a.join('|') : String(k);
 };
 
@@ -772,6 +794,27 @@ const tabGroupOf = (id) => (TAB_GROUPS.find(([, ids]) => ids.includes(id)) || ['
 const BOTTOM_TABS = [['dashboard', 'Home'], ['gauges', 'Gauges'], ['spotvalues', 'Values'], ['parameters', 'Params']];
 const closeNavDrawer = () => document.body.classList.remove('nav-open');
 
+// The OpenInverter mark: a graded ring around three phase waves (blue,
+// yellow, red), as in favicon.svg. `idp` keeps its gradient/clip ids unique
+// where more than one is on the page (navbar, sign-in card)
+const PHASE_WAVE = 'M-30 24 C -24 11, -18 11, -12 24 C -6 37, 0 37, 6 24 C 12 11, 18 11, 24 24 C 30 37, 36 37, 42 24 C 48 11, 54 11, 60 24';
+const LogoMark = ({ idp, cls, onclick, title }) => html`
+  <svg class=${cls || undefined} viewBox="0 0 48 48" onclick=${onclick} title=${title} aria-hidden=${title ? undefined : 'true'}>
+    <defs>
+      <linearGradient id=${idp + '-ring'} x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#d4d4d4" />
+        <stop offset="100%" stop-color="#636363" />
+      </linearGradient>
+      <clipPath id=${idp + '-clip'}><circle cx="24" cy="24" r="19.6" /></clipPath>
+    </defs>
+    <circle cx="24" cy="24" r="21.4" fill="none" stroke=${'url(#' + idp + '-ring)'} stroke-width="2.4" />
+    <g clip-path=${'url(#' + idp + '-clip)'} fill="none" stroke-width="2.4" stroke-linecap="round">
+      <path stroke="#5b9dff" opacity=".95" d=${PHASE_WAVE} />
+      <path stroke="#ffcf54" opacity=".95" transform="translate(12 0)" d=${PHASE_WAVE} />
+      <path stroke="#ff6b6b" opacity=".95" transform="translate(24 0)" d=${PHASE_WAVE} />
+    </g>
+  </svg>`;
+
 const Navbar = () => {
   const { state, dispatch } = useContext(Store);
   const active = state.activeTab;
@@ -780,21 +823,7 @@ const Navbar = () => {
   return html`
     <aside id="navbar">
       <div id="logo">
-        <svg viewBox="0 0 48 48" onclick=${() => dispatch({ type: 'TOGGLE_NAVBAR' })} title="Toggle navigation">
-          <defs>
-            <linearGradient id="logo-ring" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0%" stop-color="#d4d4d4" />
-              <stop offset="100%" stop-color="#636363" />
-            </linearGradient>
-            <clipPath id="logo-clip"><circle cx="24" cy="24" r="19.6" /></clipPath>
-          </defs>
-          <circle cx="24" cy="24" r="21.4" fill="none" stroke="url(#logo-ring)" stroke-width="2.4" />
-          <g clip-path="url(#logo-clip)" fill="none" stroke-width="2.4" stroke-linecap="round">
-            <path stroke="#5b9dff" opacity=".95" d="M-30 24 C -24 11, -18 11, -12 24 C -6 37, 0 37, 6 24 C 12 11, 18 11, 24 24 C 30 37, 36 37, 42 24 C 48 11, 54 11, 60 24" />
-            <path stroke="#ffcf54" opacity=".95" transform="translate(12 0)" d="M-30 24 C -24 11, -18 11, -12 24 C -6 37, 0 37, 6 24 C 12 11, 18 11, 24 24 C 30 37, 36 37, 42 24 C 48 11, 54 11, 60 24" />
-            <path stroke="#ff6b6b" opacity=".95" transform="translate(24 0)" d="M-30 24 C -24 11, -18 11, -12 24 C -6 37, 0 37, 6 24 C 12 11, 18 11, 24 24 C 30 37, 36 37, 42 24 C 48 11, 54 11, 60 24" />
-          </g>
-        </svg>
+        <${LogoMark} idp="nav" onclick=${() => dispatch({ type: 'TOGGLE_NAVBAR' })} title="Toggle navigation" />
         <span class="brand-name navbar-text">OpenInverter</span>
       </div>
       <nav aria-label="Sections">
@@ -926,12 +955,16 @@ const BottomBar = () => {
 
 // ==================== Parameters ====================
 
+// openinverter.org's community parameter database (submit / subscribe)
+const PARAM_DB_URL = 'https://openinverter.org/parameters/';
+
 const Parameters = () => {
   const { state, dispatch } = useContext(Store);
   const [editing, setEditing] = useState(null);
   const [editValue, setEditValue] = useState('');
   const [subToken, setSubToken] = useState('');
   const [showSubscribe, setShowSubscribe] = useState(false);
+  const [showSubmit, setShowSubmit] = useState(false); // parameter database submit dialog
   const [search, setSearch] = useState('');
   const [actionsOpen, setActionsOpen] = useState(false); // responsive-only expander
   const [applying, setApplying] = useState(false); // loading a parameter set from file
@@ -945,6 +978,14 @@ const Parameters = () => {
   const [compare, setCompare] = useState(null);
   // Parameter change log entries, newest first (null = closed)
   const [logView, setLogView] = useState(null);
+  // Bitmask parameter whose flag checkboxes are open; busy while a flag's set
+  // is in flight, so a second click composes from the value it produced
+  const [bitOpen, setBitOpen] = useState(null);
+  const [bitBusy, setBitBusy] = useState(false);
+  // The unsaved-changes bar folds into a small pill for the rest of the
+  // browser session — tweaking without saving is normal
+  const [saveBarMin, setSaveBarMinState] = useState(() => { try { return window.sessionStorage.getItem('oi-savebar-min') === '1'; } catch (e) { return false; } });
+  const setSaveBarMin = (on) => { setSaveBarMinState(on); try { window.sessionStorage.setItem('oi-savebar-min', on ? '1' : '0'); } catch (e) {} };
 
   if (!state.params) return html`<div class="tabdiv main-content" style="display:flex"><p>Loading...</p></div>`;
 
@@ -969,28 +1010,48 @@ const Parameters = () => {
     dispatch({ type: 'SET_PARAM_VALUE', name, value: isNaN(num) ? value : num });
     setEditing(null);
   };
+  const toggleFlag = async (p, bit) => {
+    const val = Math.round(p.value);
+    setBitBusy(true);
+    try { await saveParam(p.name, String(val & bit ? val & ~bit : val | bit)); } finally { setBitBusy(false); }
+  };
 
-  // Submit params to the online Parameter Database
+  // Submit params to the online Parameter Database. The database takes what
+  // the classic interface sent: the device's json (parameters and values) as
+  // the multipart field "data", POSTed to api.php. It's a plain form post in
+  // a new tab — the page's own CORS rules don't apply, but the result (and any
+  // forum sign-in it wants) is only visible over there, so the dialog first
+  // says what to expect and offers the parameter file as the fallback.
   const submitToDatabase = () => {
+    const data = {};
+    for (const src of [state.params, state.spotValues || {}]) {
+      for (const n in src) {
+        const { display, enums, bitmask, name, ...raw } = src[n]; // the UI's own fields stay here
+        data[n] = raw;
+      }
+    }
     const form = document.createElement('form');
     form.method = 'POST';
-    form.action = 'https://openinverter.org/parameters/';
+    form.action = PARAM_DB_URL + 'api.php';
+    form.enctype = 'multipart/form-data';
     form.target = '_blank';
     const input = document.createElement('input');
     input.type = 'hidden';
-    input.name = 'parameters_json';
-    input.value = JSON.stringify(state.params);
+    input.name = 'data';
+    input.value = JSON.stringify(data);
     form.appendChild(input);
     document.body.appendChild(form);
     form.submit();
     document.body.removeChild(form);
+    setShowSubmit(false);
   };
+  const paramsHref = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(state.params, null, 2));
 
   // Subscribe to parameter set
   const doSubscribe = async () => {
     if (!subToken.trim()) return;
     try {
-      const r = await fetch('https://openinverter.org/parameters/api.php?token=' + encodeURIComponent(subToken.trim()));
+      const r = await fetch(PARAM_DB_URL + 'api.php?token=' + encodeURIComponent(subToken.trim()));
       if (!r.ok) { alert('Failed to fetch parameter set'); return; }
       const params = await r.json();
       // Save subscription token
@@ -1225,7 +1286,7 @@ const Parameters = () => {
         <button onclick=${() => api.getText('save').then(r => alert(r || 'Parameters saved'))}><${Icon} n="save" />Save parameters to flash</button>
         <button onclick=${() => api.getText('load')}><${Icon} n="undo" />Restore parameters from flash</button>
         </${Gate}>
-        <a download="params.json" href=${'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(state.params, null, 2))}><button><${Icon} n="download" />Download parameters file</button></a>
+        <a download="params.json" href=${paramsHref}><button><${Icon} n="download" />Download parameters file</button></a>
         ${/* No accept filter: Android pickers report .json as octet-stream/plain and grey it out; we validate JSON in loadParamsFromFile instead. */ ''}
         <${Gate} need="operator">
         <input id="paramfile" type="file" hidden onchange=${loadParamsFromFile} />
@@ -1257,7 +1318,7 @@ const Parameters = () => {
         ${state.presets.length === 0 && html`<p style="font-size:.72rem;color:var(--text3);margin:.25rem 0 0">A preset is a named set of parameter values you can apply in one tap — here, or from an Action button on a gauges page.</p>`}
         </${Gate}>
         <h3 class="underline">Parameter Database</h3>
-        <button onclick=${submitToDatabase}><${Icon} n="cloud" />Submit parameters</button>
+        <button onclick=${() => setShowSubmit(true)}><${Icon} n="cloud" />Submit parameters</button>
         <${Gate} need="operator">
         <button onclick=${() => setShowSubscribe(true)}><${Icon} n="rss" />Subscribe to parameter set</button>
         <button onclick=${stopSubscription}><${Icon} n="x" />Stop subscription</button>
@@ -1269,16 +1330,22 @@ const Parameters = () => {
       </div>
       <div class="main-left">
         <h2>Parameters</h2>
-        ${state.unsavedParams > 0 && can('operator') && html`
+        ${state.unsavedParams > 0 && can('operator') && (saveBarMin ? html`
+          <div id="savebar" class="savebar min" role="status">
+            <button type="button" class="savebar-pill" onclick=${() => setSaveBarMin(false)}
+              title="Live but not saved to flash — lost when the inverter restarts. Click for Save / Restore.">
+              <span class="savebar-dot" aria-hidden="true"></span>${state.unsavedParams} unsaved
+            </button>
+          </div>` : html`
           <div id="savebar" class="savebar" role="status">
             <span class="savebar-dot" aria-hidden="true"></span>
-            <b>${state.unsavedParams} change${state.unsavedParams === 1 ? ' is' : 's are'} live but not saved to flash</b>
-            <span class="savebar-sub">Lost when the inverter restarts.</span>
+            <span class="savebar-text"><b>${state.unsavedParams} unsaved change${state.unsavedParams === 1 ? '' : 's'}</b><span class="savebar-sub"> · live until the inverter restarts</span></span>
             <span class="savebar-actions">
-              <button onclick=${() => api.getText('load').then(() => api.getJSON('json')).then(json => dispatch({ type: 'SET_PARAMS', payload: json })).catch(() => {})}><${Icon} n="undo" />Restore from flash</button>
-              <button class="primary" onclick=${() => api.getText('save').then(r => showToast((r || '').trim() || 'Parameters saved', 'ok')).catch(e => showToast('Save failed: ' + e.message, 'error'))}><${Icon} n="save" />Save to flash</button>
+              <button title="Restore from flash" onclick=${() => api.getText('load').then(() => api.getJSON('json')).then(json => dispatch({ type: 'SET_PARAMS', payload: json })).catch(() => {})}><${Icon} n="undo" size=${12} />Restore</button>
+              <button class="primary" title="Save to flash" onclick=${() => api.getText('save').then(r => showToast((r || '').trim() || 'Parameters saved', 'ok')).catch(e => showToast('Save failed: ' + e.message, 'error'))}><${Icon} n="save" size=${12} />Save</button>
+              <button class="savebar-hide" aria-label="Minimise" title="Minimise for this session" onclick=${() => setSaveBarMin(true)}>×</button>
             </span>
-          </div>`}
+          </div>`)}
         <table id="params" class="fullheight" style="width:auto;table-layout:auto">
           <thead><tr><th></th><th>I</th><th>Name</th><th>Value</th><th>Unit</th><th>Min</th><th>Max</th><th>Default</th></tr></thead>
           <tbody id="paramBody">
@@ -1297,7 +1364,27 @@ const Parameters = () => {
                   <td>${p.i !== undefined ? p.i : '-'}</td>
                   <td><div class="tooltip">${p.name}<span class="tooltiptext ${docstrings.get(p.name) ? '' : 'tooltiptext-empty'}">${docstrings.get(p.name) || 'No description available.'}</span></div></td>
                   <td>
-                    ${p.enums ? html`
+                    ${p.bitmask ? html`
+                      ${/* Bitmask: the set flags, opening to one checkbox per bit */ ''}
+                      <div class="bitmask">
+                        <button type="button" class="bitmask-sum" aria-expanded=${bitOpen === p.name ? 'true' : 'false'}
+                          onclick=${() => setBitOpen(bitOpen === p.name ? null : p.name)}>
+                          <span class="bitmask-names">${enumLabel(p.enums, p.value, p.maximum)}</span>
+                          <span class="bitmask-num">${Math.round(p.value)}</span>
+                        </button>
+                        ${bitOpen === p.name && html`
+                          <div class="bitmask-list">
+                            ${Object.keys(p.enums).map(Number).filter(b => b > 0).sort((a, b) => a - b).map(bit => {
+                              const on = (Math.round(p.value) & bit) !== 0;
+                              const tooBig = !on && p.maximum != null && (Math.round(p.value) | bit) > p.maximum;
+                              return html`<label key=${bit} class="bitmask-flag">
+                                <input type="checkbox" checked=${on} disabled=${!can('operator') || bitBusy || tooBig}
+                                  onchange=${() => toggleFlag(p, bit)} />${p.enums[bit]}<span class="bitmask-bit">${bit}</span>
+                              </label>`;
+                            })}
+                          </div>`}
+                      </div>
+                    ` : p.enums ? html`
                       <select class="styled" value=${String(p.value)} disabled=${!can('operator')} onchange=${e => saveParam(p.name, e.target.value)}>
                         ${Object.keys(p.enums).map(k => html`<option value=${k}>${p.enums[k]}</option>`)}
                       </select>
@@ -1330,9 +1417,24 @@ const Parameters = () => {
         </table>
       </div>
     </div>
+    ${showSubmit && html`
+      <${Modal} id="submit-db" title="Submit to the Parameter Database" onClose=${() => setShowSubmit(false)}>
+        <p style="font-size:.85rem">This opens <b>openinverter.org</b> in a new tab and sends it your parameters and spot values. The result shows in that tab, not here.</p>
+        <ul style="font-size:.82rem;color:var(--text2);margin:0 0 .5rem;padding-left:1.2em">
+          <li>The browser (not the inverter) needs internet access.</li>
+          <li>Sign in to the openinverter.org forum in this browser first — the database files submissions under your forum account.</li>
+          <li>The database hasn't listed a new set since 2023 and may no longer accept submissions. If the new tab shows an error, a sign-in page or just the list of sets, download the parameter file and share it on the forum instead.</li>
+        </ul>
+        ${typeof navigator !== 'undefined' && navigator.onLine === false && html`<p class="submit-offline" style="font-size:.82rem;color:var(--red)">This browser is offline — the submission can't reach openinverter.org.</p>`}
+        <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;margin-top:.5rem">
+          <a download="params.json" href=${paramsHref}><button style="width:auto"><${Icon} n="download" />Download parameters file</button></a>
+          <button id="submit-db-go" class="primary" style="width:auto" onclick=${submitToDatabase}><${Icon} n="cloud" />Submit to openinverter.org</button>
+        </div>
+      </${Modal}>
+    `}
     ${showSubscribe && html`
       <${Modal} id="subscribe-modal" title="Subscribe to parameter set" onClose=${() => setShowSubscribe(false)}>
-        <p style="font-size:.85rem">The Parameter Database lets OpenInverter community members share parameter settings. Browse it <a href="https://openinverter.org/parameters/" target="_blank">here</a>.</p>
+        <p style="font-size:.85rem">The Parameter Database lets OpenInverter community members share parameter settings. Browse it <a href=${PARAM_DB_URL} target="_blank">here</a>.</p>
         <p style="font-size:.85rem">Enter a subscription token to automatically sync your inverter's settings with a parameter set from the database.</p>
         <p style="font-size:.8rem;color:var(--text2)">Note: your inverter needs internet access for this feature.</p>
         <div style="display:flex;gap:8px;align-items:center;margin-top:.5rem">
@@ -1578,12 +1680,7 @@ const SpotValues = () => {
     // id-less but served live by the firmware.
     if (showFavs && fastVals[v.name] !== undefined && (v.id !== undefined || v.virtual)) {
       const val = fastVals[v.name];
-      if (v.enums) {
-        if (v.enums[val] !== undefined) return v.enums[val];
-        const a = []; for (const k in v.enums) if (val & parseInt(k)) a.push(v.enums[k]);
-        if (a.length > 0) return a.join('|');
-      }
-      return val;
+      return v.enums ? enumLabel(v.enums, val) : val;
     }
     return v.display;
   };
@@ -1595,15 +1692,22 @@ const SpotValues = () => {
     : (docstrings.get(v.name) || 'No description available.');
   const svTipEmpty = (v) => !v.virtual && !docstrings.get(v.name);
 
-  // Enable multi-column only if table content overflows available height
+  // Enable multi-column only if table content overflows available height,
+  // and only where two columns fit (350px each) - on a phone it would just
+  // be one column with different widths. The space is measured from the
+  // list's place in the page, not on screen: on a phone the whole page
+  // scrolls, so an on-screen top grew as you scrolled down and flipped the
+  // layout (and the name column's width) part-way through the list
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
     const check = () => {
       const table = el.querySelector('table');
       if (!table) return;
-      const availH = window.innerHeight - el.getBoundingClientRect().top - 40;
-      setMultiCol(table.scrollHeight > availH);
+      let top = 0;
+      for (let n = el; n && n !== document.body; n = n.offsetParent) top += n.offsetTop;
+      const availH = window.innerHeight - top - 40;
+      setMultiCol(el.clientWidth >= 700 && table.scrollHeight > availH);
     };
     check();
     // Re-check when filtered items change
@@ -1658,7 +1762,11 @@ const SpotValues = () => {
                     style="background:none;border:none;cursor:pointer;font-size:1rem;padding:0;color:${isFav(v.name)?'var(--amber)':'var(--text3)'}">
                     ${isFav(v.name) ? '★' : '☆'}
                   </button>
-                </td><td class="sv-name"><div class="tooltip">${v.name}<span class="tooltiptext ${svTipEmpty(v) ? 'tooltiptext-empty' : ''}">${svTip(v)}</span></div></td><td class="sv-val">${getDisplay(v)}</td>${sparks && html`<td class="sv-spark">${!v.enums && html`<${Sparkline} data=${histRef.current[v.name]} width=${64} height=${16} />`}</td>`}<td class="sv-unit">${v.unit && v.unit.indexOf('=') === -1 ? v.unit : ''}</td></tr>
+                </td><td class="sv-name"><div class="tooltip">${v.name}<span class="tooltiptext ${svTipEmpty(v) ? 'tooltiptext-empty' : ''}">${svTip(v)}</span></div></td>${v.enums
+                  // enum and bitmask text (a status like "Run, UdcLow") takes the
+                  // sparkline and unit cells too, which it never uses
+                  ? html`<td class="sv-val sv-wide" colspan=${sparks ? 3 : 2}>${getDisplay(v)}</td>`
+                  : html`<td class="sv-val">${getDisplay(v)}</td>${sparks && html`<td class="sv-spark"><${Sparkline} data=${histRef.current[v.name]} width=${64} height=${16} /></td>`}<td class="sv-unit">${v.unit && v.unit.indexOf('=') === -1 ? v.unit : ''}</td>`}</tr>
             `)}
           </tbody>
         </table>
@@ -1680,7 +1788,10 @@ const exportUiSettings = async () => {
       if (v != null) prefs[k] = v;
     });
   } catch (e) {}
-  const bundle = { type: 'openinverter-ui-settings', version: 1, exported: new Date().toISOString(), favorites, gauges, plots, virtualvals, presets, prefs };
+  // The pictures the gauge pages show travel along as data URLs (a JSON
+  // bundle can't hold bytes); the UI's own images come with every update
+  const images = await readImages(layoutImages(gauges));
+  const bundle = { type: 'openinverter-ui-settings', version: 1, exported: new Date().toISOString(), favorites, gauges, plots, virtualvals, presets, prefs, images };
   const a = document.createElement('a');
   a.href = 'data:application/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(bundle, null, 2));
   a.download = 'ui-settings.json';
@@ -1711,8 +1822,43 @@ async function stashFilesForUpdate() {
       if (r.ok) files[name] = await r.text();
     } catch (e) {}
   }));
-  try { localStorage.setItem(UPDATE_STASH_KEY, JSON.stringify({ at: Date.now(), files })); } catch (e) { return -1; }
+  // Uploaded images (img-*) ride along as data URLs when there's room, so
+  // image tiles don't come back empty; past the quota only layouts are kept
+  const images = present ? await readImages([...present].filter(isUserImage)) : {};
+  const save = (o) => { try { localStorage.setItem(UPDATE_STASH_KEY, JSON.stringify(o)); return true; } catch (e) { return false; } };
+  if (!save({ at: Date.now(), files, images }) && !save({ at: Date.now(), files })) return -1;
   return Object.keys(files).length;
+}
+// { name: dataURL } for the user images (img-*) among names, skipping any
+// that can't be read
+async function readImages(names) {
+  const out = {};
+  await Promise.all(names.filter(isUserImage).map(async name => {
+    try {
+      const r = await fetch('/' + name, { cache: 'no-store' });
+      if (r.ok) out[name] = await blobToDataUrl(await r.blob());
+    } catch (e) {}
+  }));
+  return out;
+}
+// The uploaded images a gauges.json shows, on every page: image tiles and
+// page backgrounds
+const layoutImages = (gauges) => [...new Set(((gauges && gauges.pages) || [])
+  .flatMap(p => [...(p.items || []).filter(g => g.type === 'image').map(g => g.file), p.bg && p.bg.file])
+  .filter(isUserImage))];
+const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
+  const fr = new FileReader();
+  fr.onload = () => resolve(fr.result);
+  fr.onerror = () => reject(fr.error);
+  fr.readAsDataURL(blob);
+});
+function dataUrlToBlob(url) {
+  const m = /^data:([^;,]*);base64,(.*)$/.exec(url);
+  if (!m) throw new Error('not a data URL');
+  const bin = window.atob(m[2]);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: m[1] });
 }
 
 // Runs once at load (after sign-in when that's on). Only fills in files the
@@ -1733,11 +1879,15 @@ async function restoreFilesAfterUpdate() {
     present = new Set((await r.json()).map(f => String(f.name).replace(/^\/+/, '')));
   } catch (e) { return 0; }
   let restored = 0;
-  for (const [name, text] of Object.entries(stash.files)) {
+  const uploads = [
+    ...Object.entries(stash.files).map(([name, text]) => [name, () => new Blob([text], { type: 'application/json' })]),
+    ...Object.entries(stash.images || {}).map(([name, url]) => [name, () => dataUrlToBlob(url)]),
+  ];
+  for (const [name, blob] of uploads) {
     if (present.has(name)) continue; // already there (newer): leave it
     try {
       const fd = new FormData();
-      fd.append('updatefile', new Blob([text], { type: 'application/json' }), name);
+      fd.append('updatefile', blob(), name);
       const up = await fetch('/edit', { method: 'POST', body: fd });
       if (!up.ok) return restored;
       restored++;
@@ -2208,7 +2358,7 @@ const Update = () => {
           <p>A daily check flags newer releases with a badge in the sidebar (toggle it off with <b>Daily update check</b>). When one is available its release list loads automatically; otherwise <b>Get releases</b> lists them from the GitHub repo above (pre-filled with the repo this build came from). The image for your board is selected by default — then <b>Download & install</b>, or use <b>Install OTA image from file</b> to flash one you built locally.</p>
           <p><b>Update channel</b>: <b>Stable</b> (default) offers tested releases only. <b>Dev</b> also offers the pre-releases (<code>vX.Y-dev.N</code>) built from every change on the dev branch — newer, less tested; a dev device still moves on to the stable release that follows them.</p>
           <p>Use <b>Upload single file</b> for individual file tweaks.</p>
-          <p><b>Your settings survive updates.</b> The device keeps its own settings (pins, CAN, name, UI preferences) and user accounts outside the filesystem. Your layouts — gauges, plots, presets, favourites — are backed up in this browser just before flashing and put back automatically after the reboot. <b>Export settings (backup)</b> is still worth doing before flashing over USB or from another browser.</p>
+          <p><b>Your settings survive updates.</b> The device keeps its own settings (pins, CAN, name, UI preferences) and user accounts outside the filesystem. Your layouts — gauges, plots, presets, favourites, and the images on your gauge pages — are backed up in this browser just before flashing and put back automatically after the reboot. <b>Export settings (backup)</b> is still worth doing before flashing over USB or from another browser.</p>
           <p style="font-size:.8rem;color:var(--text3);margin:0">The bootloader and partition table aren't touched, so a bad image stays recoverable over USB. The web interface reboots and the page reloads when done.</p>
         </div>
         `}
@@ -2350,13 +2500,17 @@ const FieldPicker = ({ value, spotNames, onChange }) => {
   `;
 };
 
+// Most rows one `stream` read asks for, and most values in all: the ESP
+// holds the whole reply in RAM before sending it on (2500 values ~ 20 KB)
+const STREAM_MAX = 500, STREAM_VALUES_MAX = 2500;
+
 const Plot = () => {
   const { state, dispatch } = useContext(Store);
   const [plots, setPlots] = useState([]);
   const [plotting, setPlotting] = useState(false);
   const [editing, setEditing] = useState(false);
   const [maxValues, setMaxValues] = useState(500);
-  const [burstLength, setBurstLength] = useState(5);
+  const [burstLength, setBurstLength] = useState(10);
   const [sampleTick, setSampleTick] = useState(0); // bumps once per fetch of new samples
   const valsRef = useRef({});
   const queueRef = useRef([]); // samples pending chart draw (several per fetch with Burst)
@@ -2381,18 +2535,47 @@ const Plot = () => {
     // Long name lists overflow the inverter's 128-char UART command buffer —
     // fall back to chunked single samples (no burst) rather than truncating
     const chunked = !state.canMode && ('get ' + combined).length > 128;
+    // Over UART the inverter's own `stream <n> <names>` (libopeninv, so
+    // stm32-sine and ZombieVerter alike) samples in a tight loop and answers
+    // with all n rows at once: 100 rows of 3 values in ~60 ms, where
+    // get&repeat pays a full UART round trip per sample (~1.2 s for 100).
+    // It takes at most 10 names and isn't there over CAN (the ESP answers
+    // `get` via SDO), so those keep get&repeat. A batch is a burst of
+    // back-to-back samples, ideal for fast signals (angle, id, iq)
+    const streamN = Math.max(1, Math.min(STREAM_MAX, Math.floor(STREAM_VALUES_MAX / allNames.length), burstLength));
+    const useStream = !state.canMode && allNames.length <= 10 && ('stream ' + streamN + ' ' + combined).length <= 128;
 
     const loop = async () => {
       if (!running) return;
       try {
-        if (chunked) {
+        if (useStream) {
+          const text = await api.getText('stream ' + streamN + ' ' + combined, 0, 5000);
+          if (!running) return;
+          // One CSV row per sample; keep only whole rows, so a cut-off last
+          // line or an error message never shifts values onto another series
+          queueRef.current = [];
+          for (const line of text.split(/\r?\n/)) {
+            const vals = line.trim().split(',');
+            if (vals.length !== allNames.length) continue;
+            const nums = vals.map(Number);
+            if (nums.some(isNaN) || vals.some(x => x.trim() === '')) continue;
+            const sample = {};
+            allNames.forEach((name, i) => { sample[name] = nums[i]; });
+            queueRef.current.push(sample);
+          }
+          if (queueRef.current.length) {
+            valsRef.current = queueRef.current[queueRef.current.length - 1]; // latest, for live readouts
+            setSampleTick(t => t + 1);
+          }
+        } else if (chunked) {
           const sample = await api.getValuesChunked(allNames);
           if (!running) return;
           queueRef.current = [sample];
           valsRef.current = sample;
           setSampleTick(t => t + 1);
         } else {
-          const text = await api.getText('get ' + combined, burstLength);
+          // get&repeat: one UART/SDO round trip per sample (the firmware caps it at 100)
+          const text = await api.getText('get ' + combined, Math.min(100, Math.max(0, burstLength)));
           if (!running) return;
           const vals = text.match(/[\-\d\.]+/g) || [];
           // Only accept whole sample groups: an error reply (or a truncated
@@ -2459,7 +2642,7 @@ const Plot = () => {
           const items = data.plots.map(p => ({ ...p, id: p.id || nextId.current++ }));
           setPlots(items);
           setMaxValues(data.maxValues || 500);
-          setBurstLength(data.burstLength || 5);
+          setBurstLength(data.burstLength || 10);
           if (items.length > 0) nextId.current = Math.max(...items.map(p => p.id)) + 1;
         }
       }
@@ -2488,9 +2671,10 @@ const Plot = () => {
           <div style="display:flex;gap:6px;align-items:center">
             <label style="font-size:.8rem;font-weight:500">Points</label>
             <input type="number" value=${maxValues} oninput=${e => setMaxValues(parseInt(e.target.value)||100)} style="width:5em;font-size:.8rem;padding:4px 6px" />
-            <label style="font-size:.8rem;font-weight:500">Burst</label>
-            <input type="number" value=${burstLength} oninput=${e => setBurstLength(parseInt(e.target.value)||1)} style="width:4em;font-size:.8rem;padding:4px 6px" />
+            <label style="font-size:.8rem;font-weight:500" title="Samples per read">Burst</label>
+            <input id="plot-burst" type="number" min="1" max=${STREAM_MAX} value=${burstLength} oninput=${e => setBurstLength(Math.max(1, parseInt(e.target.value) || 1))} style="width:4.5em;font-size:.8rem;padding:4px 6px" />
           </div>
+          <p class="edit-help" style="font-size:.72rem;color:var(--text3);margin:0">Samples per read. Over UART with up to 10 values the inverter streams them back-to-back in one reply (fast, up to ${STREAM_MAX}). A batch is samples taken back-to-back, so a large Burst suits fast signals (angle, currents); slow ones plot as flat steps. Over CAN, or with more values, each sample is its own read (up to 100), so a large Burst makes the chart update in bigger, slower steps.</p>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
           <button onclick=${addPlot}><${Icon} n="plus" />Add plot</button>
@@ -2653,10 +2837,26 @@ const Logger = () => {
 
 // ==================== CAN Mapping ====================
 
+// The inverter terminal's 'can print' reply -> mapping rows like 'can list'
+// gives in CAN mode (by name, as the terminal has no ids). Throws when the
+// reply has text but no mapping lines (an unknown command, say).
+function parseCanPrint(text) {
+  const rows = [];
+  const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  for (const l of lines) {
+    const m = /^can\s+(tx|rx)\s+(\S+)\s+(0x[0-9a-f]+|\d+)\s+(-?\d+)\s+(-?\d+)(?:\s+(-?[\d.]+))?(?:\s+(-?\d+))?/i.exec(l);
+    if (m) rows.push({ isrx: m[1].toLowerCase() === 'rx', name: m[2], id: Number(m[3]), position: Number(m[4]), length: Number(m[5]),
+      gain: m[6] !== undefined ? parseFloat(m[6]) : 1, offset: m[7] !== undefined ? Number(m[7]) : 0 });
+  }
+  if (lines.length && !rows.length) throw new Error(lines[0].slice(0, 80));
+  return rows;
+}
+
 const CanMapping = () => {
   const { state } = useContext(Store);
   const [mappings, setMappings] = useState([]);   // new rows being edited
   const [existing, setExisting] = useState([]);   // mappings read from the device
+  const [loadErr, setLoadErr] = useState('');     // why they couldn't be read
   const [loading, setLoading] = useState(false);
   const [virtuals, setVirtuals] = useState([]);   // ESP-side virtual spot values
   const [virtMsg, setVirtMsg] = useState('');
@@ -2670,13 +2870,21 @@ const CanMapping = () => {
     for (const n in src) if (src[n].id) idToName[src[n].id] = n;
   }
 
+  // CAN mode: the firmware walks the device's map over SDO ('can list' JSON).
+  // UART: the inverter terminal's 'can print' lists one
+  // "can tx|rx name canid pos len gain offset" line per item.
   const loadMappings = async () => {
-    if (!state.canMode) return;
     setLoading(true);
+    setLoadErr('');
     try {
-      const text = await api.getText('can list');
-      setExisting(JSON.parse(text));
-    } catch (e) { setExisting([]); }
+      const text = await api.getText(state.canMode ? 'can list' : 'can print');
+      setExisting(state.canMode ? JSON.parse(text) : parseCanPrint(text));
+    } catch (e) {
+      setExisting([]);
+      setLoadErr(state.canMode
+        ? 'Could not read the mappings from the device over CAN (' + e.message + ').'
+        : 'The inverter did not list its CAN mappings' + (e.message ? ' (' + e.message + ')' : '') + '. Its firmware may be too old for "can print".');
+    }
     setLoading(false);
   };
 
@@ -2730,9 +2938,13 @@ const CanMapping = () => {
       // CAN id accepts decimal (592) or hex (0x250)
       const cid = Number(String(m.canid == null ? '' : m.canid).trim() || 0);
       if (isNaN(cid) || cid < 0 || cid > 0x1FFFFFFF) { alert(m.name + ': invalid CAN ID "' + m.canid + '" — use decimal (592) or hex (0x250)'); return; }
-      const cmd = 'can ' + m.txrx + ' ' + m.name + ' ' + cid + ' ' + Number(m.pos||0) + ' ' + Number(m.bits||8) + ' ' + Number(m.gain||1);
+      // Always send the offset (bias): older inverter firmware (5.39) rejects a line without it
+      const ofs = Math.round(Number(m.offset) || 0);
+      if (ofs < -128 || ofs > 127) { alert(m.name + ': bias must be between -128 and 127'); return; }
+      const cmd = 'can ' + m.txrx + ' ' + m.name + ' ' + cid + ' ' + Number(m.pos||0) + ' ' + Number(m.bits||8) + ' ' + Number(m.gain||1) + ' ' + ofs;
       const r = await api.getText(cmd);
-      if (r.indexOf('error') === 0) { alert(m.name + ': ' + r); return; }
+      // CAN mode answers "error: ...", the inverter terminal in words
+      if (/^\s*(error|unknown|invalid|missing|cannot|max )/i.test(r)) { alert(m.name + ': ' + r.trim()); return; }
     }
     const r = await api.getText('save');
     alert(r || 'Mappings saved');
@@ -2745,9 +2957,9 @@ const CanMapping = () => {
       <div class="main-right">
         <h3 class="underline">Actions</h3>
         <${Gate} need="operator">
-        <button onclick=${() => setMappings([...mappings, { name: '', txrx: 'tx', canid: 0, pos: 0, bits: 8, gain: 1 }])}><${Icon} n="plus" />Add new mapping</button>
+        <button onclick=${() => setMappings([...mappings, { name: '', txrx: 'tx', canid: 0, pos: 0, bits: 8, gain: 1, offset: 0 }])}><${Icon} n="plus" />Add new mapping</button>
         <button onclick=${saveMappings}><${Icon} n="save" />Save mappings to flash</button>
-        ${state.canMode && html`<button onclick=${loadMappings}><${Icon} n="refresh" />Reload from device</button>`}
+        <button onclick=${loadMappings}><${Icon} n="refresh" />Reload from device</button>
         <button onclick=${async () => {
           if (!confirm('Remove ALL CAN mappings from the device?')) return;
           await api.getText('can clear');
@@ -2760,19 +2972,24 @@ const CanMapping = () => {
       <div class="main-left">
         <h2>CAN Mapping</h2>
         <p>Configure CAN mapping settings for your OpenInverter board.</p>
-        ${state.canMode && (() => {
+        ${(() => {
+          // UART can only delete by parameter ('can del name' drops all its items)
           const removeMap = async (m) => {
-            await api.getText('can rm ' + m.index + ' ' + m.subindex);
+            if (!state.canMode) {
+              const n = existing.filter(x => x.name === m.name).length;
+              if (n > 1 && !confirm('The inverter removes mappings by parameter: delete all ' + n + ' mappings of ' + m.name + '?')) return;
+            }
+            await api.getText(state.canMode ? 'can rm ' + m.index + ' ' + m.subindex : 'can del ' + m.name);
             await api.getText('save');
             loadMappings();
           };
           const mapTable = (list) => html`
-            <table style="width:auto;table-layout:auto;margin-bottom:1rem">
+            <table class="canmap-list" style="width:auto;table-layout:auto;margin-bottom:1rem">
               <thead><tr><th style="min-width:110px">Parameter</th><th>CAN ID</th><th>Offset</th><th>Length</th><th>Gain</th><th>Bias</th><th></th></tr></thead>
               <tbody>
-                ${list.map(m => html`
-                  <tr key=${'e' + m.index + '-' + m.subindex}>
-                    <td style="font-weight:500">${idToName[m.paramid] || ('#' + m.paramid)}</td>
+                ${list.map((m, i) => html`
+                  <tr key=${state.canMode ? 'e' + m.index + '-' + m.subindex : 'e' + i}>
+                    <td style="font-weight:500">${m.name || idToName[m.paramid] || ('#' + m.paramid)}</td>
                     <td style="font-family:var(--num)">0x${Number(m.id).toString(16).toUpperCase()}</td>
                     <td>${m.position}</td>
                     <td>${m.length}</td>
@@ -2787,7 +3004,8 @@ const CanMapping = () => {
           const rxMaps = existing.filter(m => m.isrx);
           return html`
             <h3 class="underline">Mappings on device ${loading ? '(loading...)' : ''}</h3>
-            ${existing.length === 0 && !loading && html`<p style="color:var(--text3)">No mappings configured on the device.</p>`}
+            ${loadErr && !loading && html`<p id="canmap-error" style="color:var(--amber)">${loadErr}</p>`}
+            ${existing.length === 0 && !loading && !loadErr && html`<p style="color:var(--text3)">No mappings configured on the device.</p>`}
             ${txMaps.length > 0 && html`
               <h3 style="margin-top:.75rem">Transmit (TX)</h3>
               ${mapTable(txMaps)}
@@ -2800,23 +3018,24 @@ const CanMapping = () => {
         })()}
         <${Gate} need="operator">
         <h3 class="underline">New mappings</h3>
-        <table style="width:auto;table-layout:auto">
-          <thead><tr><th style="min-width:110px">Spot Value</th><th>TX/RX</th><th style="min-width:60px">CAN ID</th><th style="min-width:50px">Offset</th><th style="min-width:50px">Length</th><th style="min-width:50px">Gain</th><th></th></tr></thead>
+        <table class="canmap-new" style="width:auto;table-layout:auto">
+          <thead><tr><th style="min-width:110px">Spot Value</th><th>TX/RX</th><th style="min-width:60px">CAN ID</th><th style="min-width:50px">Offset</th><th style="min-width:50px">Length</th><th style="min-width:50px">Gain</th><th style="min-width:50px">Bias</th><th></th></tr></thead>
           <tbody>
             ${mappings.map((m, i) => html`
               <tr key=${i}>
-                <td><select value=${m.name} onchange=${e => { const nm = [...mappings]; nm[i].name = e.target.value; setMappings(nm); }} style="width:100%">
+                <td data-label="Spot value"><select value=${m.name} onchange=${e => { const nm = [...mappings]; nm[i].name = e.target.value; setMappings(nm); }} style="width:100%">
                   <option value="">Select...</option>
                   ${spotNames.map(n => html`<option value=${n}>${n}</option>`)}
                 </select></td>
-                <td><select value=${m.txrx} onchange=${e => { const nm = [...mappings]; nm[i].txrx = e.target.value; setMappings(nm); }}>
+                <td data-label="TX/RX"><select value=${m.txrx} onchange=${e => { const nm = [...mappings]; nm[i].txrx = e.target.value; setMappings(nm); }}>
                   <option value="tx">TX</option><option value="rx">RX</option>
                 </select></td>
-                <td><input type="text" value=${m.canid} placeholder="0x250" oninput=${e => { const nm = [...mappings]; nm[i].canid = e.target.value; setMappings(nm); }} style="width:6em;font-family:var(--num)" /></td>
-                <td><input type="number" value=${m.pos} oninput=${e => { const nm = [...mappings]; nm[i].pos = e.target.value; setMappings(nm); }} style="width:4em" /></td>
-                <td><input type="number" value=${m.bits} oninput=${e => { const nm = [...mappings]; nm[i].bits = e.target.value; setMappings(nm); }} style="width:4em" /></td>
-                <td><input type="number" value=${m.gain} oninput=${e => { const nm = [...mappings]; nm[i].gain = e.target.value; setMappings(nm); }} style="width:4em" /></td>
-                <td><button onclick=${() => setMappings(mappings.filter((_, j) => j !== i))} style="padding:2px 6px;font-size:.7rem">✕</button></td>
+                <td data-label="CAN ID"><input type="text" value=${m.canid} placeholder="0x250" oninput=${e => { const nm = [...mappings]; nm[i].canid = e.target.value; setMappings(nm); }} style="width:6em;font-family:var(--num)" /></td>
+                <td data-label="Offset"><input type="number" value=${m.pos} oninput=${e => { const nm = [...mappings]; nm[i].pos = e.target.value; setMappings(nm); }} style="width:5.5em" /></td>
+                <td data-label="Length"><input type="number" value=${m.bits} oninput=${e => { const nm = [...mappings]; nm[i].bits = e.target.value; setMappings(nm); }} style="width:5.5em" /></td>
+                <td data-label="Gain"><input type="number" value=${m.gain} oninput=${e => { const nm = [...mappings]; nm[i].gain = e.target.value; setMappings(nm); }} style="width:7em" /></td>
+                <td data-label="Bias"><input type="number" step="1" value=${m.offset} oninput=${e => { const nm = [...mappings]; nm[i].offset = e.target.value; setMappings(nm); }} style="width:5.5em" /></td>
+                <td class="canmap-del"><button onclick=${() => setMappings(mappings.filter((_, j) => j !== i))} style="padding:2px 6px;font-size:.7rem">✕</button></td>
               </tr>
             `)}
           </tbody>
@@ -2829,23 +3048,23 @@ const CanMapping = () => {
             and are included in the Settings export. Max 16.
           </p>
           ${virtuals.length > 0 && html`
-            <table style="width:auto;table-layout:auto;margin-bottom:.5rem">
+            <table class="canmap-new" style="width:auto;table-layout:auto;margin-bottom:.5rem">
               <thead><tr><th>Name</th><th>CAN ID</th><th>Start bit</th><th>Bits</th><th>Gain</th><th>Offset</th><th>Unit</th><th>Signed</th><th></th></tr></thead>
               <tbody>
                 ${virtuals.map((v, i) => html`
                   <tr key=${'v' + i}>
-                    <td><div style="display:flex;align-items:center">
+                    <td data-label="Name"><div style="display:flex;align-items:center">
                       <span style="color:var(--text3);font-family:var(--num)">v_</span>
                       <input type="text" value=${v.name} oninput=${e => { const nv = [...virtuals]; nv[i].name = e.target.value; setVirtuals(nv); }} style="width:7em;font-family:var(--num)" />
                     </div></td>
-                    <td><input type="text" value=${v.id} placeholder="0x250" oninput=${e => { const nv = [...virtuals]; nv[i].id = e.target.value; setVirtuals(nv); }} style="width:6em;font-family:var(--num)" /></td>
-                    <td><input type="number" min="0" max="63" value=${v.pos} oninput=${e => { const nv = [...virtuals]; nv[i].pos = e.target.value; setVirtuals(nv); }} style="width:4em" /></td>
-                    <td><input type="number" min="1" max="32" value=${v.len} oninput=${e => { const nv = [...virtuals]; nv[i].len = e.target.value; setVirtuals(nv); }} style="width:4em" /></td>
-                    <td><input type="number" step="any" value=${v.gain} oninput=${e => { const nv = [...virtuals]; nv[i].gain = e.target.value; setVirtuals(nv); }} style="width:4.5em" /></td>
-                    <td><input type="number" step="any" value=${v.offset} oninput=${e => { const nv = [...virtuals]; nv[i].offset = e.target.value; setVirtuals(nv); }} style="width:4.5em" /></td>
-                    <td><input type="text" value=${v.unit || ''} oninput=${e => { const nv = [...virtuals]; nv[i].unit = e.target.value; setVirtuals(nv); }} style="width:3.5em" /></td>
-                    <td style="text-align:center"><input type="checkbox" checked=${!!v.signed} onchange=${e => { const nv = [...virtuals]; nv[i].signed = e.target.checked; setVirtuals(nv); }} /></td>
-                    <td><button onclick=${() => setVirtuals(virtuals.filter((_, j) => j !== i))} style="padding:2px 6px;font-size:.7rem;color:var(--red)">✕</button></td>
+                    <td data-label="CAN ID"><input type="text" value=${v.id} placeholder="0x250" oninput=${e => { const nv = [...virtuals]; nv[i].id = e.target.value; setVirtuals(nv); }} style="width:6em;font-family:var(--num)" /></td>
+                    <td data-label="Start bit"><input type="number" min="0" max="63" value=${v.pos} oninput=${e => { const nv = [...virtuals]; nv[i].pos = e.target.value; setVirtuals(nv); }} style="width:5.5em" /></td>
+                    <td data-label="Bits"><input type="number" min="1" max="32" value=${v.len} oninput=${e => { const nv = [...virtuals]; nv[i].len = e.target.value; setVirtuals(nv); }} style="width:5.5em" /></td>
+                    <td data-label="Gain"><input type="number" step="any" value=${v.gain} oninput=${e => { const nv = [...virtuals]; nv[i].gain = e.target.value; setVirtuals(nv); }} style="width:4.5em" /></td>
+                    <td data-label="Offset"><input type="number" step="any" value=${v.offset} oninput=${e => { const nv = [...virtuals]; nv[i].offset = e.target.value; setVirtuals(nv); }} style="width:4.5em" /></td>
+                    <td data-label="Unit"><input type="text" value=${v.unit || ''} oninput=${e => { const nv = [...virtuals]; nv[i].unit = e.target.value; setVirtuals(nv); }} style="width:3.5em" /></td>
+                    <td data-label="Signed" style="text-align:center"><input type="checkbox" checked=${!!v.signed} onchange=${e => { const nv = [...virtuals]; nv[i].signed = e.target.checked; setVirtuals(nv); }} /></td>
+                    <td class="canmap-del"><button onclick=${() => setVirtuals(virtuals.filter((_, j) => j !== i))} style="padding:2px 6px;font-size:.7rem;color:var(--red)">✕</button></td>
                   </tr>
                 `)}
               </tbody>
@@ -2865,8 +3084,65 @@ const CanMapping = () => {
 
 // ==================== Files ====================
 
+// Files you saved or uploaded, when there's no fs-manifest.json to go by
+// (an older image): layouts, settings, the subscription, uploaded pictures
+const USER_DATA_FILES = new Set([...UPDATE_STASH_FILES, 'uiprefs.json', 'settings.json', 'subscription.js']);
+const fmtSize = (n) => n == null || isNaN(n) ? '' : n < 1024 ? n + ' B' : (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' KB';
+
 const Files = () => {
   const { state, dispatch } = useContext(Store);
+  // The image's fs-manifest.json (fs_stage.py) lists what it shipped and
+  // each file's size: those are system files (marked Original, or Modified
+  // when the size on the device differs, or Missing), anything else is yours
+  const [shipped, setShipped] = useState(null); // Map name -> size (null: unknown)
+  const [pending, setPending] = useState(null); // file awaiting delete confirmation
+  const [msg, setMsg] = useState('');
+  useEffect(() => {
+    fetch('/fs-manifest.json', { cache: 'no-store' }).then(r => r.ok ? r.json() : null)
+      .then(d => setShipped(!d || !d.files ? null
+        : new Map(Array.isArray(d.files) ? d.files.map(n => [n, null]) : Object.entries(d.files)))).catch(() => {});
+  }, []);
+  const refresh = async () => dispatch({ type: 'SET_FILE_LIST', payload: await api.getFileList() });
+  const isShipped = (name) => shipped ? shipped.has(name) : !(USER_DATA_FILES.has(name) || isUserImage(name));
+  const files = state.fileList.map(f => ({ ...f, name: String(f.name).replace(/^\/+/, '') }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const mine = files.filter(f => !isShipped(f.name));
+  const onDevice = new Set(files.map(f => f.name));
+  const system = [...files.filter(f => isShipped(f.name)),
+    ...(shipped ? [...shipped.keys()].filter(n => !onDevice.has(n)).map(name => ({ name, missing: true })) : [])]
+    .sort((a, b) => a.name.localeCompare(b.name));
+  // Original / Modified / Missing, when the manifest says what was shipped
+  const state_ = (f) => {
+    if (f.missing) return 'missing';
+    const size = shipped && shipped.get(f.name);
+    if (size == null || f.size == null) return null;
+    return Number(f.size) === Number(size) ? 'original' : 'modified';
+  };
+  const BADGE = { original: 'Original', modified: 'Modified', missing: 'Missing' };
+  const doDelete = async (f) => {
+    setPending(null);
+    const r = await api.deleteFile(f.name);
+    setMsg(r.ok ? '' : r.status === 403 ? 'Deleting ' + f.name + ' needs an admin account.'
+      : r.status === 404 ? f.name + ' was already gone.' : 'Could not delete ' + f.name + (r.status ? ' (HTTP ' + r.status + ')' : ' (no connection)') + '.');
+    await refresh().catch(() => {});
+  };
+  const row = (f) => {
+    const st = isShipped(f.name) ? state_(f) : null;
+    return html`
+    <tr key=${f.name} class=${f.missing ? 'file-missing' : ''}>
+      <td>${f.name}${st && html` <span class=${'file-badge ' + st} title=${st === 'modified' ? 'Its size differs from the file this build shipped' : st === 'missing' ? 'Shipped with this build, no longer on the device' : 'As shipped with this build'}>${BADGE[st]}</span>`}</td>
+      <td class="file-size">${fmtSize(f.size)}</td>
+      <td class="file-actions">${!f.missing && html`
+        <a class="butt" href=${'/' + f.name.split('/').map(encodeURIComponent).join('/')} download=${f.name.split('/').pop()} title=${'Download ' + f.name}><${Icon} n="download" />Download</a>
+        <button disabled=${!can('operator')} onclick=${() => setPending(f)}><${Icon} n="trash" />Delete</button>`}
+      </td>
+    </tr>`;
+  };
+  const group = (id, title, list) => list.length > 0 && html`
+    <tbody class="files-group" id=${id}>
+      <tr class="files-group-head"><th colspan="3">${title} <span class="files-count">${list.length}</span></th></tr>
+      ${list.map(row)}
+    </tbody>`;
   return html`
     <div id="files" class="tabdiv main-content" style="display:flex">
       <div class="main-right">
@@ -2884,18 +3160,24 @@ const Files = () => {
       </div>
       <div class="main-left">
         <h2>Files</h2>
-        <table>
+        ${msg && html`<p class="perm-note" id="files-msg" role="status">${msg}</p>`}
+        ${/* Download is a plain link: the browser saves what the ESP serves for
+            the name (a .gz twin downloads as the gzip itself) */ ''}
+        <table class="files-table">
           <thead><tr><th>Name</th><th>Size</th><th>Actions</th></tr></thead>
-          <tbody>
-            ${state.fileList.map(f => html`
-              <tr key=${f.name}>
-                <td>${f.name}</td>
-                <td>${f.size}</td>
-                <td><button disabled=${!can('operator')} onclick=${async () => { await api.deleteFile(f.name); dispatch({ type: 'SET_FILE_LIST', payload: await api.getFileList() }); }}>Delete</button></td>
-              </tr>
-            `)}
-          </tbody>
+          ${group('files-mine', 'Your files', mine)}
+          ${group('files-system', 'System files', system)}
         </table>
+        ${pending && html`
+          <${Modal} id="file-delete" title="Delete file" onClose=${() => setPending(null)}>
+            <p>Delete <b>${pending.name}</b>? This can't be undone.</p>
+            ${isShipped(pending.name) && html`<p style="font-size:.85rem;color:var(--amber)">It's a system file, part of the web interface: the page may stop working properly until the next update puts it back.</p>`}
+            <div style="display:flex;gap:8px;margin-top:1rem">
+              <button onclick=${() => setPending(null)}>Cancel</button>
+              <button id="file-delete-confirm" onclick=${() => doDelete(pending)}
+                style="background:var(--red);color:#fff;border-color:transparent"><${Icon} n="trash" />Delete</button>
+            </div>
+          </${Modal}>`}
       </div>
     </div>
   `;
@@ -3209,7 +3491,8 @@ const FirstAdminCard = () => {
         <button id="setup-create" class="primary" onclick=${create} disabled=${busy}><${Icon} n="check" />${busy ? 'Creating…' : 'Create admin and turn on sign-in'}</button>
       </div>
       <p class="auth-hint">Forgot the password later? Hold the board's BOOT button for 10 seconds (or type <code>auth reset</code>
-        on its serial port) to delete all users and turn sign-in off again. Passwords are stored hashed (PBKDF2), never in plain text.
+        on its serial port) to delete all users and turn sign-in off again; a signed-in admin can also turn it off
+        here. Passwords are stored hashed (PBKDF2), never in plain text.
         The connection is plain HTTP, so use this on a network you trust.</p>
     </div>`;
 };
@@ -3262,6 +3545,7 @@ const UserListCard = () => {
   const [resetFor, setResetFor] = useState(null);
   const [rpw, setRpw] = useState('');
   const [rpw2, setRpw2] = useState('');
+  const [adding, setAdding] = useState(false); // the Add user dialog is open
   const [nu, setNu] = useState({ name: '', role: 'viewer' });
   const [npw, setNpw] = useState('');
   const [npw2, setNpw2] = useState('');
@@ -3288,9 +3572,10 @@ const UserListCard = () => {
     const problem = !nu.name.trim() ? 'Choose a user name.' : passwordProblem(npw, npw2);
     if (problem) { setErr(problem); return; }
     if (await op({ op: 'add', user: nu.name.trim().toLowerCase(), password: npw, role: nu.role }, nu.name.trim().toLowerCase() + ' added')) {
-      setNu({ name: '', role: 'viewer' }); setNpw(''); setNpw2('');
+      setNu({ name: '', role: 'viewer' }); setNpw(''); setNpw2(''); setAdding(false);
     }
   };
+  const openAdd = () => { setErr(''); setNu({ name: '', role: 'viewer' }); setNpw(''); setNpw2(''); setAdding(true); };
   const resetPw = async () => {
     const problem = passwordProblem(rpw, rpw2);
     if (problem) { setErr(problem); return; }
@@ -3321,18 +3606,27 @@ const UserListCard = () => {
         </ul>
       `}
       ${users && users.length < max ? html`
-        <p class="settings-subhead">Add a user</p>
-        <div class="auth-form">
-          <label class="auth-field">User name
-            <input id="new-user" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32"
-              value=${nu.name} oninput=${e => setNu({ ...nu, name: e.target.value })} />
-          </label>
-          <label class="auth-field">Role <${RoleSelect} id="new-role" value=${nu.role} onChange=${role => setNu({ ...nu, role })} /></label>
-          <${PasswordFields} prefix="new" pw=${npw} setPw=${setNpw} pw2=${npw2} setPw2=${setNpw2} />
-          <button id="new-add" class="primary" onclick=${add}><${Icon} n="plus" />Add user</button>
-        </div>
-        <${RoleGuide} />
+        <button id="new-open" onclick=${openAdd} style="width:auto"><${Icon} n="plus" />Add user</button>
       ` : users && html`<p class="auth-hint">${max} users is the most this module keeps.</p>`}
+      ${/* Adding a user is a dialog, like setting a password, rather than a
+          form that sat open under the list */ ''}
+      ${adding && html`
+        <${Modal} id="add-user" title="Add a user" onClose=${() => setAdding(false)}>
+          <div class="auth-form">
+            <label class="auth-field">User name
+              <input id="new-user" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32"
+                value=${nu.name} oninput=${e => setNu({ ...nu, name: e.target.value })} />
+            </label>
+            <label class="auth-field">Role <${RoleSelect} id="new-role" value=${nu.role} onChange=${role => setNu({ ...nu, role })} /></label>
+            <${PasswordFields} prefix="new" pw=${npw} setPw=${setNpw} pw2=${npw2} setPw2=${setNpw2} />
+            ${err && html`<p class="auth-err" role="alert">${err}</p>`}
+            <${RoleGuide} />
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button onclick=${() => setAdding(false)}>Cancel</button>
+              <button id="new-add" class="primary" onclick=${add}><${Icon} n="plus" />Add user</button>
+            </div>
+          </div>
+        </${Modal}>`}
       ${resetFor && html`
         <${Modal} id="reset-pw" title=${'New password for ' + resetFor} onClose=${() => setResetFor(null)}>
           <div class="auth-form">
@@ -3347,16 +3641,208 @@ const UserListCard = () => {
     </div>`;
 };
 
+// Admin only: back to no accounts (sign-in off). Deletes every user, so it
+// asks first and needs your own password again; the device checks both
+// the role and the password.
+const TurnOffSignInCard = () => {
+  const [open, setOpen] = useState(false);
+  const [pw, setPw] = useState('');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const turnOff = async () => {
+    if (!pw) { setErr('Enter your password.'); return; }
+    setBusy(true); setErr('');
+    try {
+      await authPost('/auth/users', { op: 'disable', password: pw });
+      location.reload(); // no users now: the open, no-sign-in interface
+    } catch (e) {
+      setErr(e.status === 429 ? 'Too many attempts — try again in a few minutes.' : e.message);
+      setBusy(false);
+    }
+  };
+  return html`
+    <div class="dash-box compact" id="signin-off">
+      <h3>Turn off sign-in</h3>
+      <p class="auth-lead">Deletes <b>every</b> user account and turns sign-in off: anyone who can reach this module can
+        then view and change everything again, as before sign-in was set up. Settings, layouts and Wi-Fi are kept.</p>
+      <button id="signin-off-open" class="danger" onclick=${() => { setOpen(true); setPw(''); setErr(''); }}><${Icon} n="trash" />Turn off sign-in…</button>
+      ${open && html`
+        <${Modal} id="signin-off-dlg" title="Turn off sign-in?" onClose=${() => setOpen(false)}>
+          <div class="auth-form">
+            <p class="auth-lead">All users are deleted and everyone is signed out. To use sign-in again you would create
+              a new admin account.</p>
+            <label class="auth-field">Your password (${AUTH.user})
+              <input id="signin-off-pw" type="password" autocomplete="current-password" value=${pw} oninput=${e => setPw(e.target.value)} />
+            </label>
+            ${err && html`<p class="auth-err" role="alert">${err}</p>`}
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button onclick=${() => setOpen(false)}>Cancel</button>
+              <button id="signin-off-confirm" class="danger" onclick=${turnOff} disabled=${busy}><${Icon} n="trash" />${busy ? 'Turning off…' : 'Delete all users and turn off sign-in'}</button>
+            </div>
+          </div>
+        </${Modal}>`}
+    </div>`;
+};
+
 const UsersPanel = () => {
   if (!AUTH.enabled) return html`<${FirstAdminCard} />`;
   return html`
     <${MyAccountCard} />
-    ${can('admin') ? html`<${UserListCard} />` : html`
+    ${can('admin') ? html`<${UserListCard} /><${TurnOffSignInCard} />` : html`
       <div class="dash-box compact"><h3>Users</h3><p class="auth-lead">Only an admin can add or change users.</p></div>`}`;
+};
+
+// MQTT broker card (Settings → Device & Connection). Settings are admin-only
+// (/mqtt); the connection status (/mqtt/status) is readable by any viewer.
+// The device never reports the stored password, only whether one is set.
+const MQTT_BLANK = { enabled: false, host: '', port: 1883, user: '', pass_set: false, client_id: '', prefix: '',
+  names: '', interval: 5, retain: false, default_prefix: '', default_client_id: '' };
+const MqttCard = () => {
+  const { state } = useContext(Store);
+  const admin = can('admin');
+  const [cfg, setCfg] = useState(null);
+  const [pass, setPass] = useState(''); // blank = keep the stored password
+  const [clearPass, setClearPass] = useState(false);
+  const [status, setStatus] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState(null); // { ok, text }
+  const set = (k) => (e) => setCfg(c => ({ ...c, [k]: e.target.value }));
+
+  useEffect(() => {
+    let alive = true;
+    if (admin) fetch('/mqtt').then(r => r.ok ? r.json() : null)
+      .then(d => { if (alive && d) setCfg({ ...MQTT_BLANK, ...d }); }).catch(() => {});
+    const poll = () => fetch('/mqtt/status').then(r => r.ok ? r.json() : null)
+      .then(s => { if (alive && s) setStatus(s); }).catch(() => {});
+    poll();
+    const t = setInterval(poll, 5000);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
+
+  // Names the inverter's list doesn't know: spot values and parameters can
+  // both be published. Only once the real list is in (CAN mode without the
+  // parameter database has just a placeholder status/opmode pair)
+  const listLoaded = state.canMode ? state.canConnected : Object.keys(state.params || {}).length > 0;
+  const unknownNames = (!cfg || !listLoaded) ? []
+    : cfg.names.split(/[\s,;]+/).filter(n => n && !(n in (state.spotValues || {})) && !(n in (state.params || {})));
+
+  const save = async (patch = {}) => {
+    const c = { ...cfg, ...patch };
+    if (c.enabled && !c.host.trim()) {
+      setCfg(prev => ({ ...prev, enabled: false }));
+      setMsg({ ok: false, text: 'Set the broker host first.' });
+      return;
+    }
+    setSaving(true); setMsg(null);
+    const p = new URLSearchParams();
+    p.set('enabled', c.enabled ? '1' : '0');
+    p.set('host', c.host.trim());
+    p.set('port', String(parseInt(c.port) || 1883));
+    p.set('user', c.user.trim());
+    if (clearPass) p.set('pass', '');
+    else if (pass) p.set('pass', pass);
+    p.set('client_id', c.client_id.trim());
+    p.set('prefix', c.prefix.trim());
+    p.set('names', c.names.trim());
+    p.set('interval', String(parseInt(c.interval) || 5));
+    p.set('retain', c.retain ? '1' : '0');
+    try {
+      const r = await fetch('/mqtt', { method: 'POST', body: p });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status);
+      setCfg({ ...MQTT_BLANK, ...d }); setPass(''); setClearPass(false);
+      setMsg({ ok: true, text: 'Saved' });
+      setTimeout(() => setMsg(null), 2500);
+    } catch (e) {
+      setCfg(prev => ({ ...prev, enabled: cfg.enabled }));
+      setMsg({ ok: false, text: 'Save failed: ' + e.message });
+    } finally { setSaving(false); }
+  };
+
+  const pill = !status ? null
+    : !status.enabled ? html`<span class="pill muted">Off</span>`
+    : status.connected ? html`<span class="pill active"><span class="dot"></span>Connected</span>`
+    : html`<span class="pill warn">${status.last_error || 'Connecting…'}</span>`;
+
+  return html`
+    <div class="dash-box compact" id="mqtt-box">
+      <h3>MQTT Broker</h3>
+      <p class="mqtt-help">Publish spot values to an MQTT broker over plain TCP, e.g. for Home Assistant or Node-RED.</p>
+      ${status && html`
+        <div class="mqtt-status" id="mqtt-status">
+          ${pill}
+          ${status.connected && html`<span>${status.publish_count} values published${status.last_publish_age != null ? ', last ' + status.last_publish_age + ' s ago' : ''}</span>`}
+          ${status.connected && status.last_error && html`<span class="mqtt-warn">${status.last_error}</span>`}
+          ${status.unknown && status.unknown.length > 0 && html`<span class="mqtt-warn">Not found on the inverter: ${status.unknown.join(', ')}</span>`}
+        </div>`}
+      ${admin && cfg && html`
+        <${ToggleRow} label="Publish to MQTT" checked=${cfg.enabled} disabled=${saving}
+          onChange=${v => { setCfg(c => ({ ...c, enabled: v })); save({ enabled: v }); }} />
+        <div class="mqtt-form">
+          <label class="mqtt-wide">Broker host
+            <input id="mqtt-host" type="text" value=${cfg.host} placeholder="192.168.1.50 or homeassistant.local"
+              oninput=${set('host')} autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore />
+          </label>
+          <label>Port
+            <input id="mqtt-port" type="number" min="1" max="65535" value=${cfg.port} oninput=${set('port')} />
+          </label>
+          <label>Username
+            <input id="mqtt-user" type="text" value=${cfg.user} placeholder="optional" oninput=${set('user')}
+              autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore />
+          </label>
+          <label>Password
+            <input id="mqtt-pass" type="password" value=${pass} disabled=${clearPass}
+              placeholder=${cfg.pass_set ? 'stored, blank keeps it' : 'optional'}
+              oninput=${e => setPass(e.target.value)} autocomplete="new-password" data-lpignore="true" data-1p-ignore />
+          </label>
+          ${cfg.pass_set && html`
+            <label class="mqtt-wide mqtt-check"><input id="mqtt-pass-clear" type="checkbox" checked=${clearPass}
+              onchange=${e => { setClearPass(e.target.checked); setPass(''); }} /> Remove the stored password</label>`}
+          <label>Client ID
+            <input id="mqtt-client-id" type="text" value=${cfg.client_id} placeholder=${cfg.default_client_id}
+              oninput=${set('client_id')} autocomplete="off" spellcheck="false" />
+          </label>
+          <label>Topic prefix
+            <input id="mqtt-prefix" type="text" value=${cfg.prefix} placeholder=${cfg.default_prefix}
+              oninput=${set('prefix')} autocomplete="off" spellcheck="false" />
+          </label>
+          <label class="mqtt-wide">Spot values (comma-separated)
+            <input id="mqtt-names" type="text" value=${cfg.names} placeholder="udc, tmphs, speed, il1rms"
+              oninput=${set('names')} autocomplete="off" spellcheck="false" />
+          </label>
+          ${unknownNames.length > 0 && html`<p class="mqtt-wide mqtt-warn" id="mqtt-unknown">Not in this inverter's parameter list: ${unknownNames.join(', ')}</p>`}
+          <label>Every (s)
+            <input id="mqtt-interval" type="number" min="1" max="3600" value=${cfg.interval} oninput=${set('interval')} />
+          </label>
+          <div class="mqtt-retain">
+            <${ToggleRow} label="Retain values" checked=${cfg.retain} onChange=${v => setCfg(c => ({ ...c, retain: v }))} />
+          </div>
+        </div>
+        <div class="mqtt-actions">
+          <button id="mqtt-save" onclick=${() => save()} disabled=${saving}><${Icon} n="save" />${saving ? 'Saving…' : 'Save'}</button>
+          ${msg && html`<span role=${msg.ok ? 'status' : 'alert'} class=${msg.ok ? 'mqtt-ok' : 'mqtt-err'}>${msg.text}</span>`}
+        </div>`}
+      <p class="mqtt-help">
+        Each value goes to <code>${'<prefix>/<name>'}</code>, and
+        <code>${'<prefix>/status'}</code> says <code>online</code> or <code>offline</code>. The broker can be an IP address, a DNS name or a <code>.local</code> name.
+      </p>
+    </div>`;
 };
 
 const Settings = () => {
   const { state, dispatch } = useContext(Store);
+  const [serialInfo, setSerialInfo] = useState(null);
+  const [serialMsg, setSerialMsg] = useState('');
+  const [serialSaving, setSerialSaving] = useState(false);
+  const saveSerialConsole = async (enabled) => {
+    setSerialSaving(true); setSerialMsg('');
+    try {
+      const r = await fetch('/settings?serial_console=' + (enabled ? '1' : '0'), { method: 'POST' });
+      if (!r.ok) { const data = await r.json(); throw new Error(data.error || 'Could not save serial console setting'); }
+      setSerialInfo({ ...serialInfo, enabled });
+    } catch (e) { setSerialMsg(e.message); }
+    finally { setSerialSaving(false); }
+  };
   const [uartRxPin, setUartRxPin] = useState(1); // configurable UART pins (default GPIO1/3)
   const [uartTxPin, setUartTxPin] = useState(3);
   const [loading, setLoading] = useState(true);
@@ -3372,22 +3858,6 @@ const Settings = () => {
   };
 
   // Dashboard hero metrics: five slots, empty = unused (at least slot 1 kept)
-  const [dashMetrics, setDashMetrics] = useState(() => {
-    const m = getDashMetrics();
-    while (m.length < 5) m.push('');
-    return m;
-  });
-  const updateDashMetric = (i, name) => {
-    const next = [...dashMetrics];
-    next[i] = name;
-    setDashMetrics(next);
-    const chosen = next.filter(Boolean).slice(0, 5);
-    try {
-      if (chosen.length) localStorage.setItem('dashMetrics', JSON.stringify(chosen));
-      else localStorage.removeItem('dashMetrics'); // back to the udc/tmphs default
-    } catch (e) {}
-    saveUiPrefsToDevice();
-  };
 
   // Import a previously exported web interface configuration bundle
   const importUiSettings = async (e) => {
@@ -3397,11 +3867,26 @@ const Settings = () => {
     try {
       const bundle = JSON.parse(await file.text());
       if (bundle.type !== 'openinverter-ui-settings') { alert('Not a UI settings export file'); return; }
+      const upBlob = async (name, blob) => {
+        const fd = new FormData();
+        fd.append('updatefile', blob, name);
+        const r = await fetch('/edit', { method: 'POST', body: fd });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+      };
       const up = async (name, data) => {
         const fd = new FormData();
         fd.append('updatefile', new Blob([JSON.stringify(data)], { type: 'application/json' }), name);
         await fetch('/edit', { method: 'POST', body: fd });
       };
+      // Images go first so the restored pages find them; one that fails
+      // (no space, bad data) is reported but doesn't stop the layouts
+      const failed = [];
+      for (const [name, url] of Object.entries(bundle.images || {})) {
+        try {
+          if (!isUserImage(name)) throw new Error('not an image-tile file');
+          await upBlob(name, dataUrlToBlob(url));
+        } catch (err) { failed.push(name); }
+      }
       if (bundle.favorites) await up('favorites.json', bundle.favorites);
       if (bundle.gauges) await up('gauges.json', bundle.gauges);
       if (bundle.plots) await up('plots.json', bundle.plots);
@@ -3417,7 +3902,7 @@ const Settings = () => {
         await up('uiprefs.json', { theme: bundle.prefs.theme || 'system', accentColor: bundle.prefs.accentColor || '', dashMetrics: dm,
           updateCheck: getUpdateCheckAuto(), updateChannel: getUpdateChannel() });
       }
-      alert('Settings imported — reloading');
+      alert('Settings imported' + (failed.length ? ', except image' + (failed.length > 1 ? 's ' : ' ') + failed.join(', ') + ' (the tiles show a placeholder)' : '') + ' — reloading');
       location.reload();
     } catch (err) { alert('Import failed: ' + err.message); }
   };
@@ -3458,6 +3943,7 @@ const Settings = () => {
   const [sdInfo, setSdInfo] = useState(null); // { available, enabled, card } from /settings
   const [devName, setDevName] = useState(''); // friendly device nickname
   const [devMsg, setDevMsg] = useState('');
+
   const saveDevName = async () => {
     const name = devName.trim();
     try {
@@ -3567,9 +4053,12 @@ const Settings = () => {
           if (data.uart_rx_pin != null) setUartRxPin(data.uart_rx_pin);
           if (data.uart_tx_pin != null) setUartTxPin(data.uart_tx_pin);
           setApFb(data.ap_fallback === true);
+          if (data.serial_console_available !== undefined)
+            setSerialInfo({ available: data.serial_console_available === true, enabled: data.serial_console === true });
           // Older firmware doesn't report SD state — keep the box hidden
           if (data.sd_available !== undefined)
-            setSdInfo({ available: data.sd_available === true, enabled: data.sd_enabled !== false, card: data.sd_card === true });
+            // probed = what this boot did (the toggle only applies after a reboot)
+            setSdInfo({ available: data.sd_available === true, enabled: data.sd_enabled === true, probed: data.sd_enabled === true, card: data.sd_card === true });
           if (typeof data.dev_name === 'string') setDevName(data.dev_name);
           setCanMode(data.can_mode === true);
           if (data.can_node_id) setCanNodeId(data.can_node_id);
@@ -3962,19 +4451,34 @@ const Settings = () => {
             : html`<p style="font-size:.72rem;color:var(--text3);margin:.35rem 0 0;max-width:350px">The hostname (<b>${(devName.trim().toLowerCase().replace(/[^a-z0-9 _-]/g, '').replace(/[ _]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || 'inverter')}.local</b>) applies after the next reboot.</p>`}
         </div>
 
+        ${serialInfo && serialInfo.available && html`
+        <div class="dash-box compact" id="serial-console-box">
+          <h3>Serial Maintenance Console</h3>
+          <${ToggleRow} label="Enable serial access (bypasses users and roles)" checked=${serialInfo.enabled}
+            disabled=${serialSaving} onChange=${saveSerialConsole} />
+          <p style="font-size:.72rem;color:var(--text3);margin:.35rem 0 0">
+            Off by default. Trusted physical access permits ECU writes, resets, firmware updates and SD logging.
+            Long bench commands can pause web updates. Auth reset recovery stays available when off.
+          </p>
+          ${serialMsg && html`<p role="alert" style="color:var(--red)">${serialMsg}</p>`}
+        </div>`}
+
         ${sdInfo && sdInfo.available && html`
-        <div class="dash-box compact">
+        <div class="dash-box compact" id="sd-card-box">
           <h3>SD Card</h3>
           <div style="max-width:350px">
             <${ToggleRow} label="Probe for an SD card at boot" checked=${sdInfo.enabled}
               onChange=${v => { setSdInfo({ ...sdInfo, enabled: v }); fetch('/settings?sd_enabled=' + (v ? '1' : '0'), { method: 'POST' }).catch(() => {}); }} />
           </div>
-          <p style="font-size:.72rem;color:var(--text3);margin:.35rem 0 0;max-width:350px">
-            Turn off on boards with no SD slot wired to the SDIO pins (e.g. Wemos D1 Mini ESP32)
-            if they fail to boot. Applies after the next reboot.
-            <b>${sdInfo.card ? 'Card detected.' : 'No card detected.'}</b>
+          <p id="sd-card-help" style="font-size:.72rem;color:var(--text3);margin:.35rem 0 0;max-width:350px">
+            Off by default. Turn on if your board has an SD card wired to the SDIO pins (for data logging),
+            then reboot; leave it off on boards without one (e.g. Wemos D1 Mini ESP32), which can hang probing for it.
+            Applies after the next reboot.
+            <b>${!sdInfo.probed ? 'Not probed at this boot.' : sdInfo.card ? 'Card detected.' : 'No card detected.'}</b>
           </p>
         </div>`}
+
+        <${MqttCard} />
 
         `}
         ${subTab === 'web' && html`
@@ -4007,27 +4511,13 @@ const Settings = () => {
           <p style="font-size:.72rem;color:var(--text3);margin:.35rem 0 0">Stops the screen sleeping while this page is open.</p>
         </div>
 
-        <div class="dash-box compact">
-          <h3>Dashboard</h3>
-          <p style="font-size:.8rem;margin:0 0 .5rem">Choose up to 5 spot values to show on the dashboard hero card. Leave a slot empty to hide it.</p>
-          <div style="display:flex;flex-wrap:wrap;gap:8px">
-            ${dashMetrics.map((name, i) => html`
-              <select class="styled" value=${name} onchange=${e => updateDashMetric(i, e.target.value)}
-                style="width:auto;min-width:130px;font-size:.8rem" title=${'Dashboard value ' + (i + 1)}>
-                <option value="">— none —</option>
-                ${Object.keys(state.spotValues || {}).sort().map(n => html`<option value=${n}>${n}${DASH_METRIC_LABELS[n] ? ' (' + DASH_METRIC_LABELS[n] + ')' : ''}</option>`)}
-              </select>
-            `)}
-          </div>
-          ${!dashMetrics.filter(Boolean).length && html`<p style="font-size:.72rem;color:var(--text3);margin:.35rem 0 0">Nothing selected — the default (udc, tmphs) is shown.</p>`}
-        </div>
 
         `}
         ${subTab === 'config' && html`
 
         <div class="dash-box compact">
           <h3>Backup & Restore</h3>
-          <p style="font-size:.8rem;margin:0 0 .5rem">Back up or restore favourites, gauge pages, presets, plot layouts and UI preferences as a single file.</p>
+          <p style="font-size:.8rem;margin:0 0 .5rem">Back up or restore favourites, gauge pages (with the images they show), presets, plot layouts and UI preferences as a single file.</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button onclick=${exportUiSettings} style="width:auto"><${Icon} n="download" />Export settings</button>
             <${Gate} need="operator">
@@ -4109,7 +4599,9 @@ const Support = () => html`
 // remounts it (which would drop the accumulated history). `points` sets the
 // visible history length and `sampleMs` how often a sample is taken from the
 // ~100ms stream — together they control the scroll rate/time window.
-const GaugeLine = ({ name, name2, min, max, min2, max2, value, value2, unit, color, color2, enums, w = 230, h = 175, points = 20, sampleMs = 100, decimals = 1 }) => {
+// `tick` counts stream samples: the trace advances on every sample, so a
+// constant value keeps scrolling in step with its neighbours.
+const GaugeLine = ({ name, name2, min, max, min2, max2, value, value2, tick, unit, color, color2, enums, w = 230, h = 175, points = 20, sampleMs = 100, decimals = 1 }) => {
   const canvasRef = useRef(null);
   const chartRef = useRef(null);
   const lastSampleRef = useRef(0);
@@ -4137,7 +4629,10 @@ const GaugeLine = ({ name, name2, min, max, min2, max2, value, value2, unit, col
           maintainAspectRatio: false, // tiles can be any shape — never snap back to 2:1
           plugins: { legend: { display: false } },
           scales: {
-            x: { type: 'linear', display: false },
+            // Pinned to the history length: left free, Chart.js fits x to the
+            // points inside the y range, so a trace squashed and stretched
+            // while it filled or whenever the value left the scale
+            x: { type: 'linear', display: false, min: 0, max: Math.max(1, points - 1) },
             y: { type: 'linear', display: true, position: 'left', min: yMin, max: yMax,
                  ticks: { color: col, font: { size: 9 }, stepSize: ((yMax - yMin) / 2) || 1, maxTicksLimit: 3 } },
             ...(dual ? { y2: { type: 'linear', display: true, position: 'right', min: y2Min, max: y2Max,
@@ -4191,10 +4686,12 @@ const GaugeLine = ({ name, name2, min, max, min2, max2, value, value2, unit, col
   // Shrinking the history trims the tail immediately
   useEffect(() => {
     const chart = chartRef.current;
-    const ds = chart && chart.data.datasets[0];
-    if (!ds || ds.data.length <= points) return;
-    ds.data.splice(0, ds.data.length - points);
-    ds.data.forEach((pt, i) => { pt.x = i; });
+    if (!chart) return;
+    chart.options.scales.x.max = Math.max(1, points - 1);
+    for (const ds of chart.data.datasets) {
+      if (ds.data.length > points) ds.data.splice(0, ds.data.length - points);
+      ds.data.forEach((pt, i) => { pt.x = points - ds.data.length + i; });
+    }
     chart.update('none');
   }, [points]);
 
@@ -4208,13 +4705,13 @@ const GaugeLine = ({ name, name2, min, max, min2, max2, value, value2, unit, col
       if (!ds || val == null || isNaN(val)) return;
       ds.data.push({ x: ds.data.length, y: val });
       while (ds.data.length > points) ds.data.shift();
-      // Renumber x values so they remain contiguous from 0
-      ds.data.forEach((pt, i) => { pt.x = i; });
+      // Newest sample at the right edge; a filling history grows from there
+      ds.data.forEach((pt, i) => { pt.x = points - ds.data.length + i; });
     };
     push(chart.data.datasets[0], value);
     if (dual) push(chart.data.datasets[1], value2);
     chart.update('none');
-  }, [value, value2]);
+  }, [tick]);
 
   return html`
     <div style=${'width:' + w + 'px;height:' + h + 'px;display:flex;flex-direction:column;align-items:center;overflow:hidden'}>
@@ -4265,6 +4762,59 @@ const hueShift = (hex, deg) => {
 // one way and regen the other, pivoting on a tick at the centre mark.
 // invertScale mirrors the whole scale (max at the arc's start, min at its
 // end), fill and labels included.
+// Peak-hold readout under a radial or bar gauge's value: the session's
+// lowest and highest values, as numbers beside the markers on the scale
+const PeakReadout = ({ peaks, decimals, fs }) => html`
+  <div class="g-peaks" style=${'font-size:' + fs}>
+    <span title="Lowest this session">▼ ${peaks.min.toFixed(decimals)}</span>
+    <span title="Highest this session">▲ ${peaks.max.toFixed(decimals)}</span>
+  </div>`;
+
+// ---- Shared by the Segmented and Zones styles of radial and bar gauges ----
+const isHex = (c) => !!c && /^#[0-9a-fA-F]{6}$/.test(c);
+const mixHex = (a, b, t) => '#' + [1, 3, 5].map(i =>
+  Math.round(parseInt(a.slice(i, i + 2), 16) * (1 - t) + parseInt(b.slice(i, i + 2), 16) * t).toString(16).padStart(2, '0')).join('');
+const ZONE_CAUTION = '#f59e0b', ZONE_DANGER = '#ef4444';
+// Warn, caution and danger colours sweep their hue only gently (the normal
+// fill's ±21° would turn amber yellow-to-orange and red orange-to-pink)
+const WARN_SWEEP = 8;
+// Zone bands along the scale, in DISPLAYED fractions (an inverted scale is
+// mirrored): the normal colour, an amber caution band over the last 15% of
+// the span below Warn, and the danger colour (the Warn colour when one is
+// chosen) from Warn up. No Warn: a single normal band. Every band is drawn
+// as a hue-offset sweep like the fill: the normal band the fill's own, the
+// caution and danger bands a subtle ±WARN_SWEEP° around their colour
+function gaugeZones(lo, hi, warn, warnColor, base, invert) {
+  const span = (hi - lo) || 1;
+  const f = (val) => Math.min(1, Math.max(0, (val - lo) / span));
+  const bands = [];
+  if (warn != null && warn > lo && warn < hi) {
+    const wf = f(warn), cf = Math.max(0, wf - 0.15);
+    if (cf > 0) bands.push([0, cf, base]);
+    bands.push([cf, wf, ZONE_CAUTION], [wf, 1, isHex(warnColor) ? warnColor : ZONE_DANGER]);
+  } else bands.push([0, 1, base]);
+  return bands.map(([a, b, col]) => invert ? [1 - b, 1 - a, col] : [a, b, col]);
+}
+// One segment of a Segmented gauge: lit when its middle falls inside the
+// displayed fill, coloured by the value it stands for. Normal blocks follow
+// the fill's hue-offset gradient along the scale (cyan to green, or the
+// custom colour swept +21° to -21°), so the look matches the filled arc
+function segColour({ m, startFrac, lenFrac, lo, hi, invert, warn, wc, center, revColor, custom, color }) {
+  if (lenFrac <= 0.004 || m < startFrac || m > startFrac + lenFrac) return null;
+  const val = lo + (invert ? 1 - m : m) * ((hi - lo) || 1);
+  if (warn != null && val >= warn) return isHex(wc) ? hueShift(wc, WARN_SWEEP * (1 - 2 * m)) : wc;
+  if (center != null && val < center && isHex(revColor)) return revColor;
+  return custom ? hueShift(color, 21 - 42 * m) : mixHex('#4cc9f0', '#54e6a4', m);
+}
+// A gradient across the whole scale, shown only over the band [f0, f1]: the
+// band shows its own slice of it, so bands line up with the full gradient
+const bandBg = (grad, f0, f1, horiz) => {
+  const len = Math.max(0.001, f1 - f0);
+  const pos = len >= 0.999 ? 0 : (horiz ? f0 / (1 - len) : 1 - f0 / (1 - len)) * 100;
+  return 'background:' + grad + ';background-size:' + (horiz ? (100 / len).toFixed(2) + '% 100%' : '100% ' + (100 / len).toFixed(2) + '%')
+    + ';background-position:' + (horiz ? pos.toFixed(2) + '% 0' : '0 ' + pos.toFixed(2) + '%');
+};
+
 const SvgGauge = ({ id, value, min = 0, max = 100, unit, color, enums, px, decimals = 1, warn, warnColor, center, invertScale, peaks, gstyle, revColor }) => {
   const size = px || 230, c = size / 2, r = Math.round(size * 0.4);
   const sw = Math.max(8, Math.round(size * 0.057));
@@ -4298,7 +4848,15 @@ const SvgGauge = ({ id, value, min = 0, max = 100, unit, color, enums, px, decim
   // Needle dial: pointer over the track instead of a fill arc; the value
   // moves into the arc's bottom gap, out of the pointer's way
   const needle = gstyle === 'needle';
+  // Segmented: the sweep as LED blocks; Zones: caution/danger bands with a
+  // pointer instead of a fill (both keep the value in the centre)
+  const segments = gstyle === 'segments';
+  const zones = gstyle === 'zones';
   const pointFrac = invertScale ? 1 - frac : frac;
+  const segN = Math.max(12, Math.min(30, Math.round(size / 9)));
+  const zoneList = zones ? gaugeZones(min, max, warn, warnColor, 'url(#' + grad + ')', invertScale) : null;
+  const arcSeg = (f0, f1, key, stroke, w, cls) => html`<circle key=${key} class=${cls || ''} cx=${c} cy=${c} r=${r} fill="none" stroke=${stroke}
+    stroke-dasharray=${(arc * (f1 - f0)).toFixed(2) + ' ' + circ.toFixed(2)} stroke-dashoffset=${(-arc * f0).toFixed(2)} style=${'stroke-width:' + w + 'px'} />`;
   // Fraction along the DISPLAYED sweep for an arbitrary value (peak ticks)
   const dispFrac = (val) => {
     const f = Math.min(1, Math.max(0, (val - min) / span));
@@ -4325,13 +4883,33 @@ const SvgGauge = ({ id, value, min = 0, max = 100, unit, color, enums, px, decim
               <stop offset="100%" stop-color="#54e6a4" />
             `}
           </linearGradient>
+          ${zoneList && zoneList.filter(([, , col]) => isHex(col)).map(([, , col]) => html`
+            <linearGradient key=${col} id=${grad + col.slice(1)} x1="0" y1="1" x2="1" y2="0">
+              <stop offset="0%" stop-color=${hueShift(col, WARN_SWEEP)} />
+              <stop offset="50%" stop-color=${col} />
+              <stop offset="100%" stop-color=${hueShift(col, -WARN_SWEEP)} />
+            </linearGradient>`)}
         </defs>
         <g transform=${'rotate(135 ' + c + ' ' + c + ')'}>
+          ${segments ? Array.from({ length: segN }, (_, i) => {
+            const gap = 0.2 / segN;
+            const col = segColour({ m: (i + 0.5) / segN, startFrac, lenFrac, lo: min, hi: max, invert: invertScale,
+              warn, wc, center: hasCenter ? center : null, revColor, custom, color });
+            return arcSeg(i / segN + gap, (i + 1) / segN - gap, 's' + i, col || undefined, Math.round(sw * 1.15), col ? 'g-seg on' : 'g-seg');
+          })
+          : zones ? zoneList
+            .map(([f0, f1, col], i) => arcSeg(f0 + 0.003, f1 - 0.003, 'z' + i, isHex(col) ? 'url(#' + grad + col.slice(1) + ')' : col, Math.max(4, Math.round(sw * 0.5)), 'g-zone'))
+          : html`
           <circle class="g-track" cx=${c} cy=${c} r=${r} stroke-dasharray=${arc + ' ' + circ} style=${'stroke-width:' + sw + 'px'} />
           <circle class="g-value ${legacyOver ? 'over' : ''}" cx=${c} cy=${c} r=${r}
             stroke=${stroke} opacity=${!needle && lenFrac > 0.004 ? 1 : 0}
             stroke-dasharray=${(arc * lenFrac) + ' ' + circ}
-            stroke-dashoffset=${-(arc * startFrac)} style=${'stroke-width:' + sw + 'px'} />
+            stroke-dashoffset=${-(arc * startFrac)} style=${'stroke-width:' + sw + 'px'} />`}
+          ${zones && v != null && html`
+            <g class="g-needle g-pointer" style=${'transform-origin:' + c + 'px ' + c + 'px;transform:rotate(' + (pointFrac * SWEEP).toFixed(2) + 'deg)'}>
+              <line x1=${c + r - Math.round(sw * 1.3)} y1=${c} x2=${c + r + Math.round(sw * 0.7)} y2=${c}
+                stroke=${warned ? wc : 'var(--text)'} stroke-width=${Math.max(3, Math.round(size * 0.022))} stroke-linecap="round" />
+            </g>`}
           ${hasCenter && tickLine(tickFrac, 'g-center-tick', 'ct')}
           ${/* Peak-hold: markers at the session's highest (and, for centred
               gauges, lowest) value seen so far */ ''}
@@ -4358,7 +4936,8 @@ const SvgGauge = ({ id, value, min = 0, max = 100, unit, color, enums, px, decim
             <div class="g-val" style=${'font-size:' + vfs.toFixed(2) + 'rem' + (warned ? ';color:' + wc : '')}>${v == null ? '—' : (enums ? String(Math.round(v)) : v.toFixed(decimals))}</div>
             ${enums
               ? (v != null && html`<div class="g-unit g-enum" style=${'font-size:' + ufs}>${enumLabel(enums, v)}</div>`)
-              : (unit && html`<div class="g-unit" style=${'font-size:' + ufs}>${unit}</div>`)}`;
+              : (unit && html`<div class="g-unit" style=${'font-size:' + ufs}>${unit}</div>`)}
+            ${peaks && !enums && size >= 90 && html`<${PeakReadout} peaks=${peaks} decimals=${decimals} fs=${ufs} />`}`;
         })()}
       </div>
       ${/* Labels hug the corners (7% in, 3% up): the arc ends sit ~22% in
@@ -4400,8 +4979,8 @@ const tileStreamName = (g) => g.name || ((g.type === 'toggle' || g.type === 'sli
 // pages and the same editor as every gauge, so any tile can sit on the
 // Dashboard or on a gauge page (doc/REDESIGN.md, phase 3). The Dashboard tab
 // is simply the page gauges.json names as `dashboard`.
-const WIDGET_TYPES = new Set(['status', 'metric', 'messages', 'terminal', 'actions', 'cansend']);
-const NO_VALUE_TYPES = ['status', 'messages', 'terminal', 'actions', 'cansend'];
+const WIDGET_TYPES = new Set(['status', 'metric', 'messages', 'terminal', 'actions', 'cansend', 'image']);
+const NO_VALUE_TYPES = ['status', 'messages', 'terminal', 'actions', 'cansend', 'image'];
 const STATUS_NAMES = ['opmode', 'status', 'lasterr'];
 const statusFigs = (g) => (Array.isArray(g.figs) && g.figs.length ? g.figs : getDashMetrics());
 // Values a tile streams besides its own: the status tile follows the run
@@ -4443,9 +5022,7 @@ function withDashboardPage(pages, data) {
 function enumText(v, enums) {
   if (!enums) return fmtNum(v);
   if (enums[v] != null) return String(enums[v]);
-  const parts = [];
-  for (const k in enums) if (Number(k) > 0 && (v & k)) parts.push(enums[k]);
-  return parts.length ? parts.join('|') : fmtNum(v, 0);
+  return isNaN(v) ? fmtNum(v, 0) : enumLabel(enums, v);
 }
 
 // A page condition ({ name, min, max, invert }) matches while the value sits
@@ -4464,26 +5041,59 @@ const condMatch = (cond, val) => {
 // ==================== Computed (formula) tiles ====================
 // A tile can derive its value from an arithmetic formula over spot values,
 // e.g. "udc*idc/1000" for power in kW. The expression is the user's own
-// config, but it's still validated against a character whitelist and
-// compiled once; identifiers resolve to streamed values (plus a few Math
-// helpers), and anything unresolvable just reads NaN → "—".
-const CALC_FUNCS = { abs: 1, min: 1, max: 1, sqrt: 1, round: 1, floor: 1, ceil: 1, pow: 1 };
-const calcNames = (expr) => [...new Set((String(expr || '').match(/[A-Za-z_]\w*/g) || []).filter(w => !CALC_FUNCS[w]))];
+// config, but it's still tokenised (calcParse) and compiled once; names
+// resolve to streamed values (plus the helpers below), and anything
+// unresolvable just reads NaN → "—" (the editor says why).
+// % is JavaScript's remainder (takes the sign of the left side); mod() is
+// always 0..b, wrap180() folds an angle to -180..180, sin/cos take degrees.
+const DEG = Math.PI / 180;
+const CALC_FUNCS = {
+  abs: Math.abs, min: Math.min, max: Math.max, sqrt: Math.sqrt, round: Math.round,
+  floor: Math.floor, ceil: Math.ceil, pow: Math.pow,
+  mod: (a, b) => ((a % b) + b) % b,
+  wrap180: x => ((((x + 180) % 360) + 360) % 360) - 180,
+  sin: d => Math.sin(d * DEG), cos: d => Math.cos(d * DEG),
+};
+const isCalcFunc = w => Object.prototype.hasOwnProperty.call(CALC_FUNCS, w);
+// Tokenises and compiles a formula: { ids, f } or { error } saying what's
+// wrong, for the editor to show. Only numbers (1.5, .5, 1e5), names,
+// + - * / % ( ) and commas get through: a '.' outside a number is refused,
+// so a formula can't reach properties (udc.constructor) of anything
+function calcParse(expr) {
+  const src = String(expr || '');
+  const tok = /\s+|(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)|([A-Za-z_]\w*)|([-+*/%(),])/y;
+  const ids = [];
+  let body = '', m, prevName = null;
+  while (tok.lastIndex < src.length) {
+    const at = tok.lastIndex;
+    if (!(m = tok.exec(src))) return { error: 'Not allowed here: "' + src.slice(at, at + 12) + '"' };
+    if (m[2]) {
+      prevName = m[2];
+      if (isCalcFunc(m[2])) body += '$F.' + m[2];
+      else { body += m[2]; if (!ids.includes(m[2])) ids.push(m[2]); }
+      continue;
+    }
+    if (m[3] === '(' && prevName && !isCalcFunc(prevName)) return { error: 'Unknown function: ' + prevName };
+    if (m[1] || m[3]) {
+      if (prevName && isCalcFunc(prevName) && m[3] !== '(') return { error: prevName + ' needs (…)' };
+      prevName = null;
+    }
+    body += m[0];
+  }
+  if (prevName && isCalcFunc(prevName)) return { error: prevName + ' needs (…)' };
+  if (!body.trim()) return { error: 'Empty formula' };
+  try {
+    // helpers come in as $F: a formula can't contain $, so no spot value can shadow it
+    const f = new Function('$F', ...ids, '"use strict";return (' + body + ')');
+    return { ids, f: (...a) => f(CALC_FUNCS, ...a) };
+  } catch (e) { return { error: 'Syntax error' }; }
+}
+const calcNames = (expr) => calcParse(expr).ids || [];
 const _calcCache = {};
 function calcEval(expr, vals) {
   let c = _calcCache[expr];
-  if (c === undefined) {
-    c = null;
-    if (/^[\w\s+\-*/().,]+$/.test(expr)) {
-      try {
-        const ids = calcNames(expr);
-        const body = String(expr).replace(/[A-Za-z_]\w*/g, w => CALC_FUNCS[w] ? 'Math.' + w : w);
-        c = { ids, f: new Function(...ids, '"use strict";return (' + body + ')') };
-      } catch (e) { c = null; }
-    }
-    _calcCache[expr] = c;
-  }
-  if (!c) return NaN;
+  if (c === undefined) c = _calcCache[expr] = calcParse(expr);
+  if (!c.f) return NaN;
   try {
     const args = c.ids.map(n => vals[n]);
     if (args.some(a => a == null || isNaN(a))) return NaN;
@@ -4527,6 +5137,7 @@ function migrateGauges(data) {
         name: p.name || 'Page ' + (pi + 1),
         cond: (p.cond && p.cond.name) ? p.cond : undefined,
         layout: p.layout === 'stack' ? 'stack' : undefined,
+        bg: pageBg(p.bg),
         items: (Array.isArray(p.items) ? p.items : []).map(g => {
           const type = g.type || 'radial';
           const floor = tileFloor(type);
@@ -4561,7 +5172,7 @@ function migrateGauges(data) {
 // Min = Max gates on EXACTLY that value (like page conditions): Min 3 / Max 3
 // lights only on 3, not 4. invert flips the lamp (lit while the value is
 // OFF/unlit) — the caption still names the value's real state.
-const IndicatorLamp = ({ value, min, max, color, enums, invert, px }) => {
+const IndicatorLamp = ({ value, min, max, color, enums, invert, px, bare }) => {
   const v = (value == null || isNaN(value)) ? null : value;
   const lo = (min == null) ? 0 : min;
   const hi = (max == null) ? lo : max;
@@ -4569,19 +5180,25 @@ const IndicatorLamp = ({ value, min, max, color, enums, invert, px }) => {
   const on = invert ? (v != null && !rawOn) : rawOn;
   const col = (color && /^#[0-9a-fA-F]{6}$/.test(color)) ? color : 'var(--accent)';
   // Lamp fills ~42% of the tile: enough presence to read at a glance while
-  // keeping clear air between it and the title above / state caption below
-  const d = Math.round(px * 0.42);
+  // keeping clear air between it and the title above / state caption below.
+  // A bare lamp (Lamp only) has neither: it's a glow that fades out by its
+  // edge, so its box is larger for a bright core about the same size
+  const d = Math.round(px * (bare ? 0.62 : 0.42));
   const label = v == null ? '—' : (enums ? enumLabel(enums, v) : (rawOn ? 'ON' : 'OFF'));
   return html`
     <div class="ind-wrap" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:${Math.round(px * 0.09)}px">
       <div class="ind-lamp ${on ? 'on' : ''}" style=${{
         width: d + 'px', height: d + 'px', borderRadius: '50%',
-        background: on ? col : 'var(--surface)',
-        border: '2px solid ' + (on ? col : 'var(--border2)'),
-        boxShadow: on ? ('0 0 ' + Math.round(px * 0.12) + 'px ' + col) : 'none',
+        // A bare lamp is invisible while off, so a lamp drawn in a background
+        // picture shows through, and lit it's a soft glow rather than a disc
+        background: bare
+          ? (on ? 'radial-gradient(circle, ' + col + ' 0 22%, color-mix(in srgb, ' + col + ' 45%, transparent) 42%, transparent 70%)' : 'transparent')
+          : (on ? col : 'var(--surface)'),
+        border: '2px solid ' + (bare ? 'transparent' : (on ? col : 'var(--border2)')),
+        boxShadow: on && !bare ? ('0 0 ' + Math.round(px * 0.12) + 'px ' + col) : 'none',
         transition: 'background .15s, box-shadow .15s',
       }}></div>
-      ${px >= 40 && html`<div class="g-unit" style=${'font-size:' + Math.max(0.7, px / 230 * 1.0).toFixed(2) + 'rem'}>${label}</div>`}
+      ${px >= 40 && !bare && html`<div class="g-unit" style=${'font-size:' + Math.max(0.7, px / 230 * 1.0).toFixed(2) + 'rem'}>${label}</div>`}
     </div>`;
 };
 
@@ -4589,7 +5206,7 @@ const IndicatorLamp = ({ value, min, max, color, enums, invert, px }) => {
 // level bar or a column depending on the tile's shape (wider = horizontal,
 // taller = vertical). Same range/gradient/over-range behaviour as the
 // radial; value overlaid in the centre, min/max in the corners.
-const BarGauge = ({ value, min = 0, max = 100, unit, color, enums, decimals = 1, w, h, warn, warnColor, center, invertScale, peaks, revColor }) => {
+const BarGauge = ({ value, min = 0, max = 100, unit, color, enums, decimals = 1, w, h, warn, warnColor, center, invertScale, peaks, revColor, gstyle }) => {
   const v = (value == null || isNaN(value)) ? null : value;
   const lo = min != null ? min : 0;
   const hi = (max == null || max === lo) ? lo + 100 : max;
@@ -4626,12 +5243,29 @@ const BarGauge = ({ value, min = 0, max = 100, unit, color, enums, decimals = 1,
   const vfs = Math.max(9, Math.min(30, Math.round(Math.min(w, h) * 0.42),
     Math.round((w * 1.7) / Math.max(2, disp.length + (!enums && unit ? 1 : 0)))));
   const showEnds = (horiz ? w : h) >= 70 && Math.min(w, h) >= 30;
+  // Segmented: LED blocks along the bar; Zones: caution/danger bands along
+  // one edge with a marker at the value, in place of the fill
+  const segments = gstyle === 'segments', zones = gstyle === 'zones';
+  const along = horiz ? 'left:' : 'bottom:', size = horiz ? 'width:' : 'height:';
+  const segN = Math.max(8, Math.min(40, Math.round((horiz ? w : h) / 14)));
   return html`
-    <div class="bar-gauge ${horiz ? 'horiz' : 'vert'}" style=${'width:' + w + 'px;height:' + h + 'px'}>
-      <div class="bar-fill ${over ? 'over' : ''}"
-        style=${(horiz ? 'left:' : 'bottom:') + (startFrac * 100).toFixed(1) + '%;'
-          + (horiz ? 'width:' : 'height:') + (lenFrac * 100).toFixed(1) + '%;'
-          + (warned ? 'background:' + wc : over ? '' : 'background:' + (revC || grad))}></div>
+    <div class="bar-gauge ${horiz ? 'horiz' : 'vert'} ${segments ? 'bar-segmented' + (horiz && h >= 44 ? ' seg-split' : '') : ''} ${zones ? 'bar-zoned' : ''}" style=${'width:' + w + 'px;height:' + h + 'px'}>
+      ${/* Each style in its own slot, so switching styles never swaps an
+          element for a list in one place */ ''}
+      ${!segments && !zones && html`<div class="bar-fill ${over ? 'over' : ''}"
+        style=${along + (startFrac * 100).toFixed(1) + '%;'
+          + size + (lenFrac * 100).toFixed(1) + '%;'
+          + (warned ? 'background:' + wc : over ? '' : 'background:' + (revC || grad))}></div>`}
+      ${segments && html`<div class="bar-segs">${Array.from({ length: segN }, (_, i) => {
+        const col = segColour({ m: (i + 0.5) / segN, startFrac, lenFrac, lo, hi, invert: invertScale,
+          warn, wc, center: hasCenter ? center : null, revColor, custom, color });
+        return html`<div key=${'s' + i} class=${'bar-seg' + (col ? ' on' : '')}
+          style=${along + (i / segN * 100).toFixed(2) + '%;' + size + (100 / segN).toFixed(2) + '%' + (col ? ';--seg:' + col : '')}></div>`;
+      })}</div>`}
+      ${zones && html`<div class="bar-zones">${gaugeZones(lo, hi, warn, warnColor, grad, invertScale).map(([f0, f1, col], i) => html`
+        <div key=${'z' + i} class="bar-zone" style=${along + (f0 * 100).toFixed(2) + '%;' + size + ((f1 - f0) * 100).toFixed(2) + '%;'
+          + (col === grad ? bandBg(grad, f0, f1, horiz) : 'background:linear-gradient(' + dir + ',' + hueShift(col, WARN_SWEEP) + ',' + col + ' 50%,' + hueShift(col, -WARN_SWEEP) + ')')}></div>`)}</div>`}
+      ${zones && v != null && html`<div class="bar-marker" style=${along + ((invertScale ? 1 - frac : frac) * 100).toFixed(2) + '%' + (warned ? ';background:' + wc : '')}></div>`}
       ${hasCenter && html`<div class="bar-center-tick" style=${(horiz ? 'left:' : 'bottom:') + (tickFrac * 100).toFixed(1) + '%'}></div>`}
       ${/* Peak-hold markers: session max (and min on centred bars) */ ''}
       ${peaks && (() => {
@@ -4644,6 +5278,7 @@ const BarGauge = ({ value, min = 0, max = 100, unit, color, enums, decimals = 1,
       })()}
       <div class="bar-val g-val" style=${'font-size:' + vfs + 'px'}>
         ${disp}${!enums && unit ? html`<span class="g-unit" style="display:inline;margin-left:4px;font-size:.5em">${unit}</span>` : ''}
+        ${peaks && !enums && h >= 44 && w >= 90 && html`<${PeakReadout} peaks=${peaks} decimals=${decimals} fs=".42em" />`}
       </div>
       ${showEnds && html`
         <span class="bar-end bar-lo">${loLabel}</span>
@@ -4655,6 +5290,21 @@ const BarGauge = ({ value, min = 0, max = 100, unit, color, enums, decimals = 1,
 // Plain text tile: the live value as large text (with unit / enum label),
 // or fixed caption text when "Static text" is set — handy for labelling
 // dashboard sections.
+// Text tile as a Badge: name, value and unit in one small pill, sized to the
+// tile but deliberately modest, like the readouts on a car's status screen
+const TextBadge = ({ title, value, unit, enums, decimals, w, h }) => {
+  const v = (value == null || isNaN(value)) ? null : value;
+  const disp = v == null ? '—' : (enums ? String(enumLabel(enums, v)) : v.toFixed(decimals));
+  const fs = Math.max(11, Math.min(26, Math.round(Math.min(h * 0.22, (w * 0.9) / Math.max(3, disp.length + 1.5)))));
+  // The name shrinks (in em of the value) to fit a narrow tile, e.g. on a phone
+  const nameEm = Math.min(0.48, (w * 0.7) / (fs * Math.max(1, String(title).length) * 0.72));
+  return html`
+    <div class="tile-badge" style=${'font-size:' + fs + 'px'}>
+      ${title && title !== '—' && html`<span class="tb-name" style=${'font-size:' + nameEm.toFixed(3) + 'em'}>${title}</span>`}
+      <span class="tb-val">${disp}${unit && !enums && v != null && html`<span class="tb-unit">${unit}</span>`}</span>
+    </div>`;
+};
+
 const TextTile = ({ value, unit, enums, text, decimals, w, h }) => {
   const isStatic = !!(text && String(text).trim());
   let disp;
@@ -4839,7 +5489,7 @@ const SliderTile = ({ g, value, editing, w, h }) => {
 // ==================== Dashboard widgets ====================
 
 // The run state: what the Dashboard's hero card always showed
-const StatusTile = ({ g, nameVals }) => {
+const StatusTile = ({ g, nameVals, tick }) => {
   const { state } = useContext(Store);
   const sv = state.spotValues || {};
   const live = (n) => (nameVals && typeof nameVals[n] === 'number' && !isNaN(nameVals[n])) ? nameVals[n]
@@ -4847,6 +5497,7 @@ const StatusTile = ({ g, nameVals }) => {
   const show = (n) => { const v = live(n); return v == null ? null : (sv[n] && sv[n].enums ? enumText(v, sv[n].enums) : fmtNum(v)); };
   const figs = statusFigs(g);
   const hist = useRef({});
+  const lastTick = useRef(null);
   // A short tile shows the metric rows that fit and hides the rest whole,
   // rather than scrolling or cutting a row in half
   const metricsRef = useRef(null);
@@ -4861,12 +5512,18 @@ const StatusTile = ({ g, nameVals }) => {
     ro.observe(box);
     return () => ro.disconnect();
   }, [!!metricsRef.current, figs.length]);
-  figs.forEach(n => {
-    const v = live(n);
-    if (typeof v !== 'number' || isNaN(v)) return;
-    const a = hist.current[n] || (hist.current[n] = []);
-    if (a[a.length - 1] !== v) { a.push(v); if (a.length > 60) a.shift(); }
-  });
+  // One point per sample (stream tick, or json poll until the stream
+  // delivers), changed or not — a steady value still scrolls in time
+  const tickKey = tick || state.spotValues;
+  if (lastTick.current !== tickKey) {
+    lastTick.current = tickKey;
+    figs.forEach(n => {
+      const v = live(n);
+      if (typeof v !== 'number' || isNaN(v)) return;
+      const a = hist.current[n] || (hist.current[n] = []);
+      a.push(v); if (a.length > 60) a.shift();
+    });
+  }
   if (state.status == null && live('opmode') == null) return html`<${Spinner} />`;
   const opmode = show('opmode') || state.opmode;
   const offline = state.commError || (state.canMode && !state.canConnected);
@@ -4905,11 +5562,14 @@ const StatusTile = ({ g, nameVals }) => {
 };
 
 // One value with its unit and a sparkline of the last minute or so
-const MetricTile = ({ g, value, unit, enums }) => {
+const MetricTile = ({ g, value, unit, enums, tick }) => {
   const hist = useRef([]);
-  if (typeof value === 'number' && !isNaN(value)) {
+  const lastTick = useRef(null);
+  // One point per stream sample, changed or not (see StatusTile)
+  if (tick !== lastTick.current && typeof value === 'number' && !isNaN(value)) {
+    lastTick.current = tick;
     const a = hist.current;
-    if (a[a.length - 1] !== value) { a.push(value); if (a.length > 60) a.shift(); }
+    a.push(value); if (a.length > 60) a.shift();
   }
   const label = g.label || DASH_METRIC_LABELS[g.name] || g.name || 'tap to set up';
   const shown = value == null || isNaN(value) ? '—'
@@ -4975,23 +5635,111 @@ const TerminalTile = () => {
     </div>`;
 };
 
+// Start the inverter: `start 2` (manual run) on the sine firmware. The FOC
+// build has no start command ("Not implemented in FOC variant") and no
+// manual run mode; its manualstart test parameter starts it in Run instead.
+// manualstart LATCHES: the firmware only acts on it once every interlock
+// passes (no throttle, brake seen, emcystop/mprot, udcsw <= udc < udclim)
+// and clears it only on starting. Left set while one blocks, the inverter
+// would start by itself later, so it's cleared again unless the start
+// happens within a few seconds, and on Stop
+const parseNum = (t) => { const m = /-?\d+(\.\d+)?/.exec(t || ''); return m ? parseFloat(m[0]) : NaN; };
+// Clear manualstart, retrying a dropped request (inverter EMI can cut the
+// Wi-Fi). True once the device has answered: "Set OK", or "Unknown
+// parameter" from firmware without it (nothing to clear)
+async function disarmManualStart() {
+  for (let i = 0; i < 3; i++) {
+    const r = await api.getText('set manualstart 0', 0, 3000).catch(() => '');
+    if (/ok|unknown parameter/i.test(r || '')) return true;
+    await new Promise(res => setTimeout(res, 400));
+  }
+  return false;
+}
+// True from setting manualstart until the start is seen or it's cleared. A
+// page closed or reloaded meanwhile sends one last clear on its way out (a
+// keepalive request the browser delivers after the page is gone)
+let manualStartArmed = false;
+// Every way a page goes: beforeunload (reload, navigation), visibilitychange
+// to hidden (a phone switching apps, often the last event it gets) and
+// pagehide; a repeated clear is harmless
+const disarmOnExit = () => {
+  if (manualStartArmed) fetch('/cmd?cmd=' + encodeURIComponent('set manualstart 0'), { keepalive: true }).catch(() => {});
+};
+window.addEventListener('beforeunload', disarmOnExit);
+window.addEventListener('pagehide', disarmOnExit);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') disarmOnExit(); });
+const DISARM_FAILED = ' WARNING: manualstart could not be cleared (no answer from the device), so the inverter may still start by itself once the interlock clears. Press Stop, or check manualstart on the Parameters page.';
+async function startInverter(statusEnums) {
+  const r = await api.getText('start 2');
+  if (!/not implemented in foc/i.test(r)) return r;
+  manualStartArmed = true;
+  const s = await api.getText('set manualstart 1').catch(() => '');
+  if (!/ok/i.test(s || '')) {
+    // Unknown whether it took: make sure it isn't left set
+    const cleared = await disarmManualStart();
+    if (cleared) manualStartArmed = false;
+    return 'FOC firmware: could not set manualstart' + (s ? ': ' + s.trim() : '') + '.' + (cleared ? '' : DISARM_FAILED);
+  }
+  for (let i = 0; i < 10; i++) {
+    await new Promise(res => setTimeout(res, 300));
+    const op = parseNum(await api.getText('get opmode').catch(() => ''));
+    if (op > 0) { manualStartArmed = false; return 'FOC firmware has no manual run mode: started in Run with manualstart.'; }
+  }
+  // Didn't start: disarm it, and say what held it back
+  const cleared = await disarmManualStart();
+  if (cleared) manualStartArmed = false;
+  const st = parseNum(await api.getText('get status').catch(() => ''));
+  const why = isNaN(st) ? '' : ' Status: ' + enumText(st, statusEnums) + '.';
+  return cleared
+    ? 'FOC firmware: the inverter did not start (an interlock is holding it), so manualstart was cleared again; it won\'t start by itself later.' + why
+    : 'FOC firmware: the inverter did not start (an interlock is holding it).' + why + DISARM_FAILED;
+}
+// Stop always clears manualstart too, whoever set it (another browser, the
+// terminal, a page since reloaded): a pending start must not fire after Stop
+async function stopInverter() {
+  const r = await api.getText('stop');
+  const cleared = await disarmManualStart();
+  if (cleared) manualStartArmed = false;
+  return cleared ? r : r + DISARM_FAILED;
+}
+
 // Start/stop and reboot buttons
 const ActionsTile = ({ g }) => {
   const { state, dispatch } = useContext(Store);
-  const [confirmAction, setConfirmAction] = useState(null); // 'inverter' | 'esp32'
+  const [confirmAction, setConfirmAction] = useState(null); // 'start' | 'inverter' | 'esp32'
   const actions = DASH_ACTIONS.filter(a => !(state.backendPc && a.id === 'reboot'));
   const want = Array.isArray(g.btns) && g.btns.length ? g.btns : actions.map(a => a.id);
+  // Into the messages box; a manualstart that couldn't be cleared is also an
+  // alert, since the regular errors poll soon replaces the box's text
+  const show = (r) => {
+    dispatch({ type: 'SET_MESSAGES', payload: r });
+    if (r && r.indexOf(DISARM_FAILED) >= 0) alert(DISARM_FAILED.trim());
+  };
+  const start = () => {
+    const statusEnums = state.spotValues && state.spotValues.status && state.spotValues.status.enums;
+    startInverter(statusEnums).then(show).catch(() => {});
+  };
+  // Starting drives the motor, so it asks first, like the reboots; Stop never waits
   const run = (id) => {
-    if (id === 'start') api.getText('start 2').then(r => dispatch({ type: 'SET_MESSAGES', payload: r }));
-    else if (id === 'stop') api.getText('stop').then(r => dispatch({ type: 'SET_MESSAGES', payload: r }));
-    else setConfirmAction(id === 'resetinv' ? 'inverter' : 'esp32');
+    if (id === 'stop') stopInverter().then(show).catch(() => {});
+    else setConfirmAction(id === 'start' ? 'start' : id === 'resetinv' ? 'inverter' : 'esp32');
   };
   return html`
     <div class="widget-actions">
       ${actions.filter(a => want.includes(a.id)).map(a => html`
         <${Gate} need=${a.need} key=${a.id}><button class=${a.id === 'reboot' ? 'danger' : ''} title=${a.label} onclick=${() => run(a.id)}><${Icon} n=${a.icon} />${a.label}</button></${Gate}>`)}
     </div>
-    ${confirmAction && html`
+    ${confirmAction === 'start' && html`
+      <${Modal} id="start-inverter" title="Start inverter" onClose=${() => setConfirmAction(null)}>
+        <p>Are you sure you want to start the inverter in manual mode?</p>
+        <p style="font-size:.85rem;color:var(--text2)">The motor can turn once it runs: make sure the vehicle is safe to move or the wheels are off the ground. On FOC firmware, which has no manual mode, it starts in normal Run.</p>
+        <div style="display:flex;gap:8px;margin-top:1rem">
+          <button onclick=${() => setConfirmAction(null)}>Cancel</button>
+          <button id="start-confirm" onclick=${() => { setConfirmAction(null); start(); }}
+            style="background:var(--red);color:#fff;border-color:transparent"><${Icon} n="play" />Start</button>
+        </div>
+      </${Modal}>`}
+    ${confirmAction && confirmAction !== 'start' && html`
       <${Modal} id="reset-modal" title=${confirmAction === 'inverter' ? 'Reset inverter' : 'Reboot ESP32'} onClose=${() => setConfirmAction(null)}>
         <p>${confirmAction === 'inverter'
           ? 'This will send a reset command to the inverter (STM32). The inverter will reboot. The web interface will remain accessible.'
@@ -5033,18 +5781,274 @@ const CanSendTile = () => {
     ${result && html`<p class="widget-note" style="font-family:var(--mono)">${result}</p>`}`;
 };
 
+// ---- Image tiles: a picture from the device's filesystem (a logo, a
+// wiring sketch). Uploads are saved as img-<name>.<ext>: the firmware treats
+// that prefix as layout data an operator may write, where any other .png/.jpg
+// is part of the UI and admin-only (src/web_logic.h). SVG is pickable but
+// never uploaded: a same-origin SVG opened directly can run script.
+const IMG_PREFIX = 'img-';
+const IMG_MAX = 200 * 1024; // the whole SPIFFS is ~1-1.5 MB, the UI included
+const IMG_TYPES = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif' };
+const isImageFile = (n) => /\.(png|jpe?g|webp|gif|svg)$/i.test(n);
+// The device files that are the user's own pictures (what backups and the
+// update stash carry). No file the firmware ships starts with img-, so an
+// update can never overwrite one (tests/e2e/image-tile.spec.mjs checks)
+const isUserImage = (n) => /^img-[\w-]+\.(png|jpe?g|webp|gif)$/i.test(String(n || ''));
+// Links open outside the app, and only to the web (no javascript: URLs);
+// checked where the tile renders, so a half-typed one just isn't a link yet
+const imgLink = (s) => (/^https?:\/\/\S+$/i.test(String(s || '').trim()) ? String(s).trim() : '');
+// SPIFFS names stop at 31 characters with the leading slash: keep the
+// user's name recognisable but short and URL-safe
+function imgFileName(file) {
+  const base = String(file.name || '').replace(/\.[^.]*$/, '').toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').replace(/^img-/, '').slice(0, 18);
+  return IMG_PREFIX + (base || 'image') + IMG_TYPES[file.type];
+}
+async function uploadImage(file) {
+  if (!IMG_TYPES[file.type]) throw new Error('Choose a PNG, JPEG, WebP or GIF image');
+  if (file.size > IMG_MAX) throw new Error('That image is ' + Math.round(file.size / 1024) + ' KB; the limit is ' + (IMG_MAX / 1024) + ' KB. Scale it down or save it as an optimised PNG/JPEG first.');
+  const name = imgFileName(file);
+  const fd = new FormData();
+  fd.append('updatefile', file, name);
+  const r = await fetch('/edit', { method: 'POST', body: fd });
+  // The reply's text is the reason (sign-in, permissions, the demo)
+  if (!r.ok) throw new Error((await r.text().catch(() => '')) || 'Upload failed (HTTP ' + r.status + ')');
+  // The firmware answers 200 even when SPIFFS filled up mid-write, so read
+  // the file back: a short one is dropped rather than shown half-drawn
+  let size = -1;
+  try { const b = await fetch('/' + name + '?v=' + Date.now(), { cache: 'no-store' }); if (b.ok) size = (await b.blob()).size; } catch (e) {}
+  if (size !== file.size) {
+    await api.deleteFile('/' + name).catch(() => {});
+    throw new Error('The device could not store the image (not enough free space?)');
+  }
+  return name;
+}
+
+// Relative src, so it resolves on the device and under the demo's base path
+// alike; ?v= (bumped by each upload) gets past the firmware's day-long image
+// cache when a file is replaced under the same name
+const ImageTile = ({ g, editing }) => {
+  // Remembered per src, not reset by an effect: a quick 404 can fire
+  // onerror before a mount effect runs, which would then clear it
+  const [brokenSrc, setBrokenSrc] = useState(null);
+  const src = g.file ? g.file + (g.v ? '?v=' + g.v : '') : '';
+  if (!src || brokenSrc === src) {
+    return html`<p class="widget-note img-empty">${!src ? (editing ? 'tap to choose an image' : '') : 'Image not found: ' + g.file}</p>`;
+  }
+  const img = html`<img class="img-pic" src=${src} alt=${g.label || ''} draggable=${false} onerror=${() => setBrokenSrc(src)}
+    style=${'object-fit:' + (g.fit === 'cover' ? 'cover' : 'contain')} />`;
+  const link = imgLink(g.href);
+  return html`
+    ${link ? html`<a class="img-link" href=${link} target="_blank" rel="noopener noreferrer">${img}</a>` : img}
+    ${g.label && html`<div class="img-caption">${g.label}</div>`}`;
+};
+
+// Pick a file already on the device or upload one (which is then picked).
+// Shared by image tiles and page backgrounds; `id` prefixes the controls.
+// onPick(name, v): v is set for a fresh upload (the cache-busting stamp)
+const ImagePicker = ({ id, file, onPick }) => {
+  const [names, setNames] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const refresh = () => api.getFileList()
+    .then(list => setNames(list.map(f => String(f.name).replace(/^\/+/, '')).filter(isImageFile).sort()))
+    .catch(() => setNames([]));
+  useEffect(() => { refresh(); }, []);
+  const opts = names ? [...new Set([...(file ? [file] : []), ...names])] : (file ? [file] : []);
+  const onFile = async (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = ''; // the same file again is a new upload
+    if (!f) return;
+    setBusy(true); setErr('');
+    try {
+      const name = await uploadImage(f);
+      onPick(name, Date.now());
+      await refresh();
+      showToast('Uploaded ' + name, 'ok');
+    } catch (ex) { setErr(ex.message || String(ex)); }
+    setBusy(false);
+  };
+  return html`
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <label style="width:4.5em">File</label>
+      <select id=${id + '-file'} value=${file || ''} onchange=${e => onPick(e.target.value || undefined)}
+        style="width:auto;min-width:11em;max-width:100%;padding:5px 30px 5px 8px">
+        <option value="">${names ? '(none)' : 'Loading…'}</option>
+        ${opts.map(n => html`<option value=${n}>${n}</option>`)}
+      </select>
+      <${Gate} need="operator">
+        <input id=${id + '-upload'} type="file" accept=${Object.keys(IMG_TYPES).join(',')} hidden disabled=${busy} onchange=${onFile} />
+        <label class="butt" for=${id + '-upload'} style="font-size:.75rem;padding:4px 12px;margin:0" aria-disabled=${busy || undefined}>
+          <${Icon} n="upload" />${busy ? 'Uploading…' : 'Upload'}</label>
+      </${Gate}>
+    </div>
+    ${err && html`<p id=${id + '-error'} class="widget-note" style="color:var(--red)">${err}</p>`}`;
+};
+
+// The image section of the tile settings
+const ImageSettings = ({ cfg, update }) => html`
+    <p class="modal-sect">Image</p>
+    <${ImagePicker} id="image" file=${cfg.file} onPick=${(name, v) => { update('file', name); if (v) update('v', v); }} />
+    <div style="display:flex;gap:8px;align-items:center">
+      <label style="width:4.5em">Fit</label>
+      <select id="image-fit" value=${cfg.fit === 'cover' ? 'cover' : 'contain'} onchange=${e => update('fit', e.target.value === 'cover' ? 'cover' : undefined)}
+        style="width:auto;min-width:11em;padding:5px 30px 5px 8px">
+        <option value="contain">Whole image</option>
+        <option value="cover">Fill the tile (crops)</option>
+      </select>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <label style="width:4.5em">Link</label>
+      <input id="image-link" type="text" inputmode="url" value=${cfg.href || ''} placeholder="https://… (optional)"
+        oninput=${e => update('href', e.target.value.trim() || undefined)} style="flex:1;padding:5px 8px" />
+    </div>
+    <p style="font-size:.72rem;color:var(--text3);margin:0">PNG, JPEG, WebP or GIF up to ${IMG_MAX / 1024} KB, stored on the device as ${IMG_PREFIX}….
+      The Label above is shown as a caption; Clear drops the card behind the image.</p>`;
+
+// ---- Page backgrounds: one picture behind a gauge page's tiles (a car
+// with borderless lamp tiles over its real lamps). It is pinned to the
+// grid's own coordinates: a block of cells (`cols` wide from column `x`,
+// `rows` tall from row `y`; the full width from the top when unset) in the
+// cell height the grid itself uses (--gs-cell, set with it in
+// applyCellSize), so a tile over a spot in the picture stays over that spot
+// at every width. A block smaller than the page keeps a small picture from
+// being stretched past its resolution and leaves room for gauges beside it.
+// Stored on the page: bg { file, v?, fit?, pos?, opacity?, x?, y?, cols?, rows }
+const BG_MAX_ROWS = 20;
+function pageBg(bg) {
+  if (!bg || typeof bg !== 'object' || !bg.file) return undefined;
+  const op = Math.round(Number(bg.opacity));
+  const int = (v, lo, hi, dflt) => { const n = Math.round(Number(v)); return isNaN(n) ? dflt : Math.max(lo, Math.min(hi, n)); };
+  const x = int(bg.x, 0, GRID_COLS - 1, 0);
+  const cols = int(bg.cols, 1, GRID_COLS - x, GRID_COLS - x);
+  const y = int(bg.y, 0, BG_MAX_ROWS - 1, 0);
+  return {
+    file: String(bg.file), v: bg.v || undefined,
+    fit: bg.fit === 'cover' ? 'cover' : undefined,
+    pos: bg.pos === 'center' ? 'center' : undefined, // top-left otherwise
+    // Text colour for tiles over the picture: a dark photo needs light text
+    // in either theme (and vice versa); the theme's own colours when unset
+    ink: bg.ink === 'light' || bg.ink === 'dark' ? bg.ink : undefined,
+    opacity: op >= 10 && op < 100 ? op : undefined,   // percent; full when unset
+    x: x || undefined, y: y || undefined,
+    cols: cols < GRID_COLS - x ? cols : undefined,    // to the right edge when unset
+    rows: Math.max(1, Math.min(BG_MAX_ROWS, Math.round(Number(bg.rows)) || 6)),
+  };
+}
+// Rows the page must span to show its whole background
+const bgBottom = (bg) => bg ? (bg.y || 0) + bg.rows : 0;
+// Whether a tile overlaps the background's block of cells
+const onBg = (bg, g) => {
+  if (!bg) return false;
+  const x = bg.x || 0, y = bg.y || 0, cols = bg.cols || (GRID_COLS - x);
+  return (g.x || 0) < x + cols && (g.x || 0) + (g.w || 1) > x && (g.y || 0) < y + bg.rows && (g.y || 0) + (g.h || 1) > y;
+};
+// A missing file fails quietly: no picture, and a note only while editing
+const PageBackground = ({ bg, editing }) => {
+  const [brokenSrc, setBrokenSrc] = useState(null);
+  const src = bg.file + (bg.v ? '?v=' + bg.v : '');
+  if (brokenSrc === src) return editing ? html`<p class="page-bg-missing">Background image not found: ${bg.file}</p>` : null;
+  const x = bg.x || 0, cols = bg.cols || (GRID_COLS - x);
+  return html`<div class="page-bg" aria-hidden="true" style=${'left:' + (x / GRID_COLS * 100) + '%;width:' + (cols / GRID_COLS * 100) + '%;'
+    + 'top:calc(var(--gs-cell, 60px) * ' + (bg.y || 0) + ');height:calc(var(--gs-cell, 60px) * ' + bg.rows + ')'}>
+    <img src=${src} alt="" draggable=${false} onerror=${() => setBrokenSrc(src)}
+      style=${'object-fit:' + (bg.fit || 'contain') + ';object-position:' + (bg.pos === 'center' ? 'center' : 'left top')
+        + (bg.opacity ? ';opacity:' + bg.opacity / 100 : '')} />
+  </div>`;
+};
+// An editor field that shows exactly what is typed while it has focus. The
+// gauge view re-renders on every poll and sample, and a plain controlled
+// `value` is written back over a half-typed entry ("0." loses its point, a
+// cleared field snaps back, a list being typed vanishes). `onInput` gets each
+// edit's text (live preview), `onCommit` the final text on change (blur,
+// Enter, a spinner step); once it loses focus the field shows the stored
+// value again, normalised.
+const DraftInput = ({ value, onInput, onCommit, ...rest }) => {
+  const [draft, setDraft] = useState(null);
+  const draftRef = useRef(null);
+  const commitRef = useRef(onCommit);
+  commitRef.current = onCommit;
+  const done = (text) => {
+    if (draftRef.current == null) return;
+    draftRef.current = null;
+    setDraft(null);
+    if (commitRef.current) commitRef.current(text);
+  };
+  // Closing the editor mid-edit unmounts the field without a blur
+  useEffect(() => () => done(draftRef.current), []);
+  return html`<input ...${rest} value=${draft != null ? draft : value}
+    oninput=${e => { draftRef.current = e.target.value; setDraft(e.target.value); if (onInput) onInput(e.target.value); }}
+    onchange=${e => done(e.target.value)} onblur=${e => done(e.target.value)}
+    onkeydown=${e => { if (e.key === 'Enter') done(e.target.value); }} />`;
+};
+
+// The page settings' Background section; Rows starts at the page's current
+// height so the picture covers what's already there
+const BackgroundSettings = ({ page, update }) => {
+  const bg = page.bg;
+  const pageRows = page.items.reduce((m, g) => Math.max(m, (g.y || 0) + (g.h || 1)), 0) || 6;
+  const sel = 'width:auto;min-width:9em;padding:4px 28px 4px 8px';
+  return html`
+    <div id="page-bg-settings" style="display:flex;flex-direction:column;gap:6px;font-size:.8rem">
+      <${ImagePicker} id="bg" file=${bg && bg.file}
+        onPick=${(name, v) => update(name ? { ...(bg || { rows: pageRows }), file: name, v: v || (bg && bg.v) } : null)} />
+      ${bg && html`
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <label style="width:4.5em">Fit</label>
+          <select id="bg-fit" value=${bg.fit || 'contain'} onchange=${e => update({ ...bg, fit: e.target.value })} style=${sel}>
+            <option value="contain">Whole image</option>
+            <option value="cover">Fill (crops)</option>
+          </select>
+          <select id="bg-pos" value=${bg.pos || 'top-left'} onchange=${e => update({ ...bg, pos: e.target.value })} style=${sel}>
+            <option value="top-left">Top left</option>
+            <option value="center">Centred</option>
+          </select>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <label style="width:4.5em">Text on it</label>
+          <select id="bg-ink" value=${bg.ink || 'theme'} onchange=${e => update({ ...bg, ink: e.target.value === 'theme' ? undefined : e.target.value })} style=${sel}>
+            <option value="theme">Theme colours</option>
+            <option value="light">Light (dark picture)</option>
+            <option value="dark">Dark (light picture)</option>
+          </select>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <label style="width:4.5em">Size</label>
+          <${DraftInput} id="bg-cols" type="number" min="1" max=${GRID_COLS - (bg.x || 0)} value=${bg.cols || (GRID_COLS - (bg.x || 0))} title="Columns"
+            onInput=${t => { const n = parseInt(t); if (n > 0) update({ ...bg, cols: n }); }} style="width:4.5em;padding:4px 6px" />
+          <span style="color:var(--text3)">×</span>
+          <${DraftInput} id="bg-rows" type="number" min="1" max=${BG_MAX_ROWS} value=${bg.rows} title="Rows"
+            onInput=${t => { const n = parseInt(t); if (n > 0) update({ ...bg, rows: n }); }} style="width:4.5em;padding:4px 6px" />
+          <label style="margin-left:6px">At</label>
+          <${DraftInput} id="bg-x" type="number" min="0" max=${GRID_COLS - 1} value=${bg.x || 0} title="Column"
+            onInput=${t => { const n = parseInt(t); if (n >= 0) update({ ...bg, x: n }); }} style="width:4.5em;padding:4px 6px" />
+          <span style="color:var(--text3)">,</span>
+          <${DraftInput} id="bg-y" type="number" min="0" max=${BG_MAX_ROWS - 1} value=${bg.y || 0} title="Row"
+            onInput=${t => { const n = parseInt(t); if (n >= 0) update({ ...bg, y: n }); }} style="width:4.5em;padding:4px 6px" />
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <label style="width:4.5em">Opacity</label>
+          <input id="bg-opacity" type="range" min="10" max="100" step="5" value=${bg.opacity || 100}
+            oninput=${e => update({ ...bg, opacity: parseInt(e.target.value) })} style="flex:1;min-width:5em" />
+        </div>
+        <button onclick=${() => update(null)} style="font-size:.72rem;padding:3px 10px;width:auto;align-self:flex-start;color:var(--red)"><${Icon} n="x" size=${11} />Remove background</button>`}
+      <p class="edit-help" style="font-size:.72rem;color:var(--text3);margin:0">A picture behind this page: Size is columns × rows (the page is ${GRID_COLS} columns wide), At is the top-left cell (column, row), counting from 0. Keep it to a block that suits the picture's resolution, with gauges beside it. It scales with the tiles, so a tile placed over a spot stays on it; tiles set to Clear sit on the picture with no card.</p>
+    </div>`;
+};
+
 // While editing, a widget is inert: a tap configures it instead of firing it
-const WidgetTile = ({ g, value, unit, enums, nameVals, editing }) => html`
+const WidgetTile = ({ g, value, unit, enums, nameVals, tick, editing }) => html`
   <div class="widget-body wt-${g.type}" inert=${editing || undefined}>
-    ${g.type === 'status' ? html`<${StatusTile} g=${g} nameVals=${nameVals} />`
-      : g.type === 'metric' ? html`<${MetricTile} g=${g} value=${value} unit=${unit} enums=${enums} />`
+    ${g.type === 'status' ? html`<${StatusTile} g=${g} nameVals=${nameVals} tick=${tick} />`
+      : g.type === 'metric' ? html`<${MetricTile} g=${g} value=${value} unit=${unit} enums=${enums} tick=${tick} />`
       : g.type === 'messages' ? html`<${MessagesTile} editing=${editing} />`
       : g.type === 'terminal' ? html`<${TerminalTile} />`
       : g.type === 'actions' ? html`<${ActionsTile} g=${g} />`
+      : g.type === 'image' ? html`<${ImageTile} g=${g} editing=${editing} />`
       : html`<${CanSendTile} />`}
   </div>`;
 
-const GaugeTileBody = ({ g, title, value, value2, unit, enums, editing, canMode, presets, peaks }) => {
+const GaugeTileBody = ({ g, title, value, value2, tick, unit, enums, editing, canMode, presets, peaks }) => {
   const ref = useRef(null);
   const [dim, setDim] = useState({ w: 0, h: 0 });
   // Alarm: fires once when the value crosses INTO the warn zone (the visual
@@ -5094,7 +6098,13 @@ const GaugeTileBody = ({ g, title, value, value2, unit, enums, editing, canMode,
   // tile uses the SAME fixed name row, so titles read as one consistent
   // size across a page of mixed tile types.
   const compactName = (g.type === 'indicator' || g.type === 'text') && h < 48 && h >= 18;
-  const showName = title !== '—' && (h >= 48 || compactName);
+  // A Lamp only indicator is just the light (e.g. over a page background
+  // picture); its title attribute still names it
+  const bareLamp = g.type === 'indicator' && !!g.lampOnly;
+  // A Badge text tile is a compact pill (name, value, unit) on its own card,
+  // readable wherever it sits, e.g. on a busy background photo
+  const badge = g.type === 'text' && !!g.badge && !(g.text && String(g.text).trim());
+  const showName = !bareLamp && !badge && title !== '—' && (h >= 48 || compactName);
   const nameH = !showName ? 0
     : compactName ? Math.max(8, Math.min(12, Math.round(h * 0.32)))
     : 16;
@@ -5112,12 +6122,15 @@ const GaugeTileBody = ({ g, title, value, value2, unit, enums, editing, canMode,
       ${w > 12 && (g.type === 'text' ? gh > 7 : gh > 12) && ((g.type === 'line')
         ? html`<${GaugeLine} key=${g.id + '-' + (g.name2 || '')} name=${g.name} name2=${g.name2 || ''} min=${g.min} max=${g.max}
             min2=${g.min2} max2=${g.max2}
-            value=${value} value2=${value2} unit=${unit} color=${g.color || ''} color2=${g.color2 || ''} enums=${enums}
+            value=${value} value2=${value2} tick=${tick} unit=${unit} color=${g.color || ''} color2=${g.color2 || ''} enums=${enums}
             points=${g.points || 20} sampleMs=${g.sampleMs || 100} decimals=${g.decimals != null ? g.decimals : 1}
             w=${w - 4} h=${gh - 2} />`
         : (g.type === 'indicator')
         ? html`<${IndicatorLamp} value=${value} min=${g.min} max=${g.max} color=${g.color || ''} enums=${enums}
-            invert=${!!g.invert} px=${Math.max(14, Math.min(w, gh) - 4)} />`
+            invert=${!!g.invert} bare=${bareLamp} px=${Math.max(14, Math.min(w, gh) - 4)} />`
+        : badge
+        ? html`<${TextBadge} title=${title} value=${value} unit=${unit} enums=${enums}
+            decimals=${g.decimals != null ? g.decimals : 1} w=${w} h=${h} />`
         : (g.type === 'text')
         ? html`<${TextTile} value=${value} unit=${unit} enums=${enums} text=${g.text || ''}
             decimals=${g.decimals != null ? g.decimals : 1} w=${w - 6} h=${gh - (gh < 20 ? 0 : 4)} />`
@@ -5127,7 +6140,7 @@ const GaugeTileBody = ({ g, title, value, value2, unit, enums, editing, canMode,
         ? html`<${BarGauge} value=${value} unit=${unit} enums=${enums} color=${g.color || ''}
             decimals=${g.decimals != null ? g.decimals : 1} min=${g.min != null ? g.min : 0}
             max=${(g.max == null || g.max === 0) ? 4000 : g.max} w=${w - 8} h=${gh - 4}
-            warn=${g.warn} warnColor=${g.warnColor} center=${g.center} invertScale=${!!g.invertScale} peaks=${peaks} revColor=${g.revColor || ''} />`
+            warn=${g.warn} warnColor=${g.warnColor} center=${g.center} invertScale=${!!g.invertScale} peaks=${peaks} revColor=${g.revColor || ''} gstyle=${g.gstyle || ''} />`
         : (g.type === 'toggle')
         ? html`<${Gate} need="operator"><${ToggleTile} g=${g} value=${value} canMode=${canMode} editing=${editing} px=${Math.max(20, Math.min(w, gh) - 4)} /></${Gate}>`
         : (g.type === 'slider')
@@ -5183,6 +6196,7 @@ const Gauges = ({ dash = false }) => {
   const [dashId, setDashId] = useState(DASH_PAGE_ID);
   const [activePage, setActivePage] = useState(dash ? DASH_PAGE_ID : 1);
   const [nameVals, setNameVals] = useState({}); // latest streamed value per name (status tiles)
+  const lastVals = useRef({}); // latest streamed value per name, for the formula editor's preview
   const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 599px)').matches);
   useEffect(() => {
     const mq = window.matchMedia('(max-width: 599px)');
@@ -5191,6 +6205,9 @@ const Gauges = ({ dash = false }) => {
     return () => mq.removeEventListener('change', on);
   }, []);
   const [lineVals, setLineVals] = useState({});
+  const seqRef = useRef(0); // stream samples applied so far (the traces' clock)
+  const ssePortRef = useRef(0); // read by the stream effect, which mustn't restart when it lands
+  ssePortRef.current = state.ssePort;
   const [editing, setEditing] = useState(false);
   const [editActionsOpen, setEditActionsOpen] = useState(false); // responsive-only expander for the editor's page/condition/starter sections
   const [configId, setConfigId] = useState(null); // gauge whose settings modal is open
@@ -5267,12 +6284,16 @@ const Gauges = ({ dash = false }) => {
   const shownPages = pages.filter(p => (dash ? p.id === dashId : p.id !== dashId));
   const page = pages.find(p => p.id === activePage) || shownPages[0] || pages[0];
   const items = page.items;
-  // On phones a 'stack' page lists its tiles in reading order
-  const stacked = page.layout === 'stack' && narrow && !editing;
+  // On phones a 'stack' page lists its tiles in reading order, unless it
+  // has a background: reflowed tiles couldn't stay on their spots in it
+  const stacked = page.layout === 'stack' && narrow && !editing && !page.bg;
   const stackRef = useRef(false);
   stackRef.current = page.layout === 'stack';
   const itemsRef = useRef(items);
   itemsRef.current = items;
+  const bgRows = bgBottom(page.bg);
+  const bgRowsRef = useRef(bgRows);
+  bgRowsRef.current = bgRows;
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
   const editingRef = useRef(editing);
@@ -5305,7 +6326,7 @@ const Gauges = ({ dash = false }) => {
     (async () => {
       let data = null;
       try {
-        const r = await fetch('/gauges.json');
+        const r = await bootFetch('/gauges.json');
         if (r.ok) data = await r.json();
       } catch (e) { /* no saved layout */ }
       const { pages: all, dashId: did } = withDashboardPage(migrateGauges(data), data);
@@ -5375,7 +6396,7 @@ const Gauges = ({ dash = false }) => {
       const availW = availWidth();
       if (!(availW > 0)) return 1;
       let cell = availW / GRID_COLS;
-      const rows = itemsRef.current.reduce((m, g) => Math.max(m, (g.y || 0) + (g.h || 1)), 0);
+      const rows = itemsRef.current.reduce((m, g) => Math.max(m, (g.y || 0) + (g.h || 1)), bgRowsRef.current);
       // A 'stack' page (the Dashboard) reads like a page and scrolls; only
       // gauge pages shrink to fit the screen height, and not on phones,
       // where the top and bottom bars leave too little height for it
@@ -5399,11 +6420,13 @@ const Gauges = ({ dash = false }) => {
         el.style.maxWidth = ''; el.style.marginLeft = ''; el.style.marginRight = '';
       }
       grid.cellHeight(cell);
+      el.style.setProperty('--gs-cell', cell + 'px'); // the page background's row unit
     };
     const grid = GridStack.init({
       column: GRID_COLS,
       cellHeight: squareCell(),
       margin: MARGIN,
+      minRow: bgRowsRef.current, // at least as tall as the page background
       float: true,
       animate: false,
       staticGrid: !editing,
@@ -5472,11 +6495,12 @@ const Gauges = ({ dash = false }) => {
       ro.disconnect();
       window.removeEventListener('resize', applyCellSize);
       el.style.maxWidth = ''; el.style.marginLeft = ''; el.style.marginRight = '';
+      el.style.removeProperty('--gs-cell');
       grid.destroy(false); gridApi.current = null;
     };
     // types join: a type switch (e.g. radial -> indicator) changes the
     // engine minimums, so re-init to reapply them
-  }, [activePage, layoutGen, items.length, editing, pages.length, items.map(g => g.type).join(), stacked]);
+  }, [activePage, layoutGen, items.length, editing, pages.length, items.map(g => g.type).join(), stacked, bgRows]);
 
   // Enter edit mode, snapshotting the layout so Cancel can restore it
   const startEditing = () => {
@@ -5700,6 +6724,8 @@ const Gauges = ({ dash = false }) => {
     }));
   const clearPageCond = () =>
     setPages(ps => ps.map(p => p.id !== activePage ? p : { ...p, cond: undefined }));
+  const updatePageBg = (bg) =>
+    setPages(ps => ps.map(p => p.id !== activePage ? p : { ...p, bg: pageBg(bg) }));
 
   // High-rate spot value fetching for the active page (pauses main json refresh)
   useEffect(() => {
@@ -5740,6 +6766,7 @@ const Gauges = ({ dash = false }) => {
       if (vals.length !== names.length) return;
       const byName = {};
       names.forEach((n, i) => { byName[n] = parseFloat(vals[i]); });
+      Object.assign(lastVals.current, byName);
       if (wantNames) setNameVals(prev => ({ ...prev, ...byName }));
       // Session recorder rides the stream, whatever the transport
       if (recRef.current) {
@@ -5765,6 +6792,7 @@ const Gauges = ({ dash = false }) => {
         if (next[k] < p.min) p.min = next[k];
         if (next[k] > p.max) p.max = next[k];
       }
+      seqRef.current++; // sparklines and line tiles advance once per sample
       setLineVals(prev => ({ ...prev, ...next }));
       // Conditional page display: when a page's condition STARTS matching,
       // switch to it. A persisting match doesn't re-trigger, so the user can
@@ -5778,12 +6806,18 @@ const Gauges = ({ dash = false }) => {
         }
       }
     };
+    // Both transports start at once: the /cmd poll shows values after one
+    // round trip and stands down when the stream delivers its first sample.
+    // A stream that never answers (a router forwarding only port 80) or is
+    // slow to open (ticket, connect) then costs nothing but the push itself.
+    let polling = false, streamLive = false, streamTried = false;
     const fetchLoop = async () => {
-      if (!active) return;
+      if (!active || streamLive) { polling = false; return; }
+      startStream(); // sse_port can land after the layout: pick it up here
       const t0 = performance.now();
       try {
         const text = await api.getText('get ' + names.join(','));
-        if (!active) return;
+        if (!active || streamLive) { polling = false; return; }
         applyText(text);
       } catch (e) { /* ignore */ }
       if (active) {
@@ -5791,37 +6825,41 @@ const Gauges = ({ dash = false }) => {
         fetchRef.current = setTimeout(fetchLoop, Math.max(0, interval - elapsed));
       }
     };
+    const poll = () => {
+      if (polling || !active) return;
+      polling = true;
+      fetchRef.current = setTimeout(fetchLoop, 0);
+    };
     // Prefer server push when the firmware offers it (sse_port in /settings):
     // one long-lived connection instead of an HTTP round-trip per sample,
     // whichever backend (UART or CAN) is behind it. Any error — old
-    // firmware, blocked port — falls back to the polling loop, which is
+    // firmware, blocked port — hands back to the polling loop, which is
     // always available.
-    if (state.ssePort && window.EventSource) {
-      (async () => {
-        let ticket = '';
-        if (AUTH.enabled) {
-          try { ticket = (await (await fetch('/auth/stream-ticket')).json()).ticket || ''; } catch (e) {}
-          if (!active) return;
-          if (!ticket) { fetchRef.current = setTimeout(fetchLoop, 0); return; } // poll instead
-        }
-        const url = location.protocol + '//' + location.hostname + ':' + state.ssePort +
-          '/stream?names=' + names.join(',') + '&ms=' + interval + (ticket ? '&t=' + ticket : '');
-        es = new EventSource(url);
-        es.onmessage = (ev) => { if (active) applyText(ev.data); };
-        es.onerror = () => {
-          if (es) { es.close(); es = null; if (active) fetchRef.current = setTimeout(fetchLoop, 0); }
-        };
-      })();
-    } else {
-      fetchRef.current = setTimeout(fetchLoop, 0);
-    }
+    const startStream = async () => {
+      if (streamTried || !ssePortRef.current || !window.EventSource) return;
+      streamTried = true;
+      let ticket = '';
+      if (AUTH.enabled) {
+        try { ticket = (await (await fetch('/auth/stream-ticket')).json()).ticket || ''; } catch (e) {}
+        if (!active || !ticket) return; // no ticket: keep polling
+      }
+      const url = location.protocol + '//' + location.hostname + ':' + ssePortRef.current +
+        '/stream?names=' + names.join(',') + '&ms=' + interval + (ticket ? '&t=' + ticket : '');
+      es = new EventSource(url);
+      es.onmessage = (ev) => { if (!active) return; streamLive = true; applyText(ev.data); };
+      es.onerror = () => {
+        if (es) { es.close(); es = null; streamLive = false; poll(); }
+      };
+    };
+    startStream();
+    poll();
     return () => {
       active = false;
       if (es) { es.close(); es = null; }
       dispatch({ type: 'SET_LOGGING', payload: false });
       if (fetchRef.current) { clearTimeout(fetchRef.current); fetchRef.current = null; }
     };
-  }, [items, configId, autoPage, state.canMode, state.ssePort, pages.map(p => (p.cond && p.cond.name) || '').join()]);
+  }, [items, configId, autoPage, state.canMode, pages.map(p => (p.cond && p.cond.name) || '').join()]);
 
   const spotNames = state.spotValues ? Object.keys(state.spotValues) : [];
 
@@ -5860,11 +6898,11 @@ const Gauges = ({ dash = false }) => {
             </div>
             <div style="display:flex;gap:8px;align-items:center">
               <label style="width:3.5em">Min</label>
-              <input type="number" value=${page.cond.min != null ? page.cond.min : ''} step="any" placeholder="any" style="width:5em;padding:4px 6px"
-                oninput=${e => { const n = parseFloat(e.target.value); updatePageCond('min', isNaN(n) ? undefined : n); }} />
+              <${DraftInput} type="number" value=${page.cond.min != null ? page.cond.min : ''} step="any" placeholder="any" style="width:5em;padding:4px 6px"
+                onInput=${t => { const n = parseFloat(t); updatePageCond('min', isNaN(n) ? undefined : n); }} />
               <label>Max</label>
-              <input type="number" value=${page.cond.max != null ? page.cond.max : ''} step="any" placeholder="any" style="width:5em;padding:4px 6px"
-                oninput=${e => { const n = parseFloat(e.target.value); updatePageCond('max', isNaN(n) ? undefined : n); }} />
+              <${DraftInput} type="number" value=${page.cond.max != null ? page.cond.max : ''} step="any" placeholder="any" style="width:5em;padding:4px 6px"
+                onInput=${t => { const n = parseFloat(t); updatePageCond('max', isNaN(n) ? undefined : n); }} />
             </div>
             <label style="display:flex;gap:8px;align-items:center;cursor:pointer">
               <span style="width:3.5em">Invert</span>
@@ -5878,10 +6916,12 @@ const Gauges = ({ dash = false }) => {
           <button onclick=${() => updatePageCond('name', '')} style="font-size:.75rem;padding:4px 10px;width:auto"><${Icon} n="plus" />Add condition</button>
           <p class="edit-help" style="font-size:.72rem;color:var(--text3);margin:.25rem 0 0">A condition switches to this page automatically while a value is in range — e.g. opmode 3 to 3, or lasterr 0 to 0 inverted (any error).</p>
         `}
+        <h3 class="underline">Page background</h3>
+        <${BackgroundSettings} page=${page} update=${updatePageBg} />
         <p class="edit-help" style="font-size:.72rem;color:var(--text3);margin:.25rem 0 0">Tap a tile to configure its value, type, colour and range — or to duplicate or remove it.</p>
         <h3 class="underline">Starter Layout</h3>
         <button onclick=${loadSampleLayout} style="font-size:.75rem;padding:4px 10px"><${Icon} n="cloud" />Load sample layout</button>
-        <p class="edit-help" style="font-size:.72rem;color:var(--text3);margin:.25rem 0 0">Six example pages (Driving, Battery, Temps, Charging, Debug, Controls) using standard value names — every gauge type included. Replaces your current gauges after confirmation.</p>
+        <p class="edit-help" style="font-size:.72rem;color:var(--text3);margin:.25rem 0 0">Seven example pages (Driving, Battery, Temps, Charging, Debug, Controls, Vehicle) using standard value names — every gauge type included, and a page background with lamp tiles over it. Replaces your current gauges after confirmation.</p>
         </div>
         `}
       </div>
@@ -5929,8 +6969,9 @@ const Gauges = ({ dash = false }) => {
           `)}
           ${editing && html`<button class="page-pill" title="Add page" onclick=${addPage}>+</button>`}
         </div>`}
-        ${items.length === 0 && !editing && html`<p style="color:var(--text3);font-size:.85rem;text-align:center;padding:2rem 0">Click Edit Layout to add a gauge.</p>`}
+        ${items.length === 0 && !editing && !page.bg && html`<p style="color:var(--text3);font-size:.85rem;text-align:center;padding:2rem 0">Click Edit Layout to add a gauge.</p>`}
         <div class=${'grid-stack' + (stacked ? ' stacked' : '')} ref=${gridRef} key=${'page-' + activePage + '-g' + layoutGen}>
+          ${page.bg && html`<${PageBackground} key=${'bg-' + page.bg.file} bg=${page.bg} editing=${editing} />`}
           ${items.map(g => {
             const sv = state.spotValues && state.spotValues[g.name];
             // Formula tiles carry their own unit text (there's no spot value
@@ -5945,14 +6986,14 @@ const Gauges = ({ dash = false }) => {
               ${/* In edit mode a tap opens the tile's settings (no overlay
                   buttons — on a 1x1 mobile tile they'd all overlap the
                   resize handle); drags are filtered by dragBusyRef */ ''}
-              <div class="grid-stack-item-content gauge-tile ${WIDGET_TYPES.has(g.type) ? 'widget-tile' : ''} ${g.type === 'status' ? 'hero-card' : ''} ${alarming ? 'alarming' : ''} ${g.transparent ? 'tile-clear' : ''}" title=${g.label || g.name || ''}
+              <div class="grid-stack-item-content gauge-tile ${WIDGET_TYPES.has(g.type) ? 'widget-tile' : ''} ${g.type === 'status' ? 'hero-card' : ''} ${alarming ? 'alarming' : ''} ${g.transparent ? 'tile-clear' : ''} ${onBg(page.bg, g) ? 'on-bg' + (page.bg.ink ? ' ink-' + page.bg.ink : '') : ''}" title=${g.label || g.name || ''}
                 style=${alarming ? '--alarmc:' + ((g.warnColor && /^#[0-9a-fA-F]{6}$/.test(g.warnColor)) ? g.warnColor : '#ef4444') : ''}
                 onclick=${editing ? (() => { if (!dragBusyRef.current) setConfigId(g.id); }) : undefined}>
                 ${/* 'tap to set up' only for truly unconfigured tiles — a
                     static-text tile is fully configured without a value or
                     label (its body IS the text), and an action tile shows its
                     label on the button itself (no name row) */ ''}
-                ${WIDGET_TYPES.has(g.type) ? html`<${WidgetTile} g=${g} value=${lineVals[g.id]} unit=${unit} enums=${enums} nameVals=${nameVals} editing=${editing} />` : (() => {
+                ${WIDGET_TYPES.has(g.type) ? html`<${WidgetTile} g=${g} value=${lineVals[g.id]} unit=${unit} enums=${enums} nameVals=${nameVals} tick=${seqRef.current} editing=${editing} />` : (() => {
                   const configured = g.type === 'text' ? !!(g.name || g.label || g.calc || (g.text && String(g.text).trim()))
                     : g.type === 'action' ? !!(g.label || g.param || g.canId || g.presetId != null)
                     : g.type === 'toggle' ? !!(g.label || g.param || g.canId)
@@ -5961,7 +7002,7 @@ const Gauges = ({ dash = false }) => {
                   const title = g.type === 'action' ? (editing && !configured ? 'tap to set up' : '—')
                     : (g.label || g.name || ((g.type === 'toggle' || g.type === 'slider') && g.param) || g.calc
                        || (editing && !configured ? 'tap to set up' : '—'));
-                  return html`<${GaugeTileBody} g=${g} title=${title} value=${lineVals[g.id]} value2=${lineVals[g.id + ':2']} unit=${unit} enums=${enums}
+                  return html`<${GaugeTileBody} g=${g} title=${title} value=${lineVals[g.id]} value2=${lineVals[g.id + ':2']} tick=${seqRef.current} unit=${unit} enums=${enums}
                     editing=${editing} canMode=${state.canMode} presets=${state.presets}
                     peaks=${g.peak ? peaksRef.current[g.id] : undefined} />`;
                 })()}
@@ -6020,6 +7061,7 @@ const Gauges = ({ dash = false }) => {
                     <option value="terminal">Command terminal</option>
                     <option value="actions">Action buttons</option>
                     <option value="cansend">CAN frame sender</option>
+                    <option value="image">Image</option>
                   </optgroup>
                 </select>
                 <label style="margin-left:8px">Colour</label>
@@ -6029,7 +7071,7 @@ const Gauges = ({ dash = false }) => {
               </div>
               <div style="display:flex;gap:8px;align-items:center">
                 <label style="width:4.5em">Label</label>
-                <input type="text" value=${cfg.label || ''} placeholder="(shows the value name)" maxlength="24"
+                <input type="text" value=${cfg.label || ''} placeholder=${cfg.type === 'image' ? '(caption, optional)' : '(shows the value name)'} maxlength="24"
                   oninput=${e => updateGaugeConfig(cfg.id, 'label', e.target.value)} style="flex:1;padding:5px 8px" />
               </div>
               <label style="display:flex;gap:8px;align-items:center;cursor:pointer">
@@ -6041,14 +7083,14 @@ const Gauges = ({ dash = false }) => {
               <div style="display:flex;gap:8px;align-items:center">
                 <label style="width:4.5em">Size</label>
                 ${tileFreeform(cfg.type) ? html`
-                  <input type="number" min=${tileFloor(cfg.type)} max=${GRID_COLS} value=${cfg.w} title="Width (cells)"
-                    onchange=${e => setGaugeSize(cfg.id, parseInt(e.target.value), cfg.h)} style="width:5em;padding:5px 6px" />
+                  <${DraftInput} type="number" min=${tileFloor(cfg.type)} max=${GRID_COLS} value=${cfg.w} title="Width (cells)"
+                    onCommit=${t => setGaugeSize(cfg.id, parseInt(t), cfg.h)} style="width:5em;padding:5px 6px" />
                   <label>×</label>
-                  <input type="number" min=${tileFloor(cfg.type)} max=${GRID_COLS} value=${cfg.h} title="Height (cells)"
-                    onchange=${e => setGaugeSize(cfg.id, cfg.w, parseInt(e.target.value))} style="width:5em;padding:5px 6px" />
+                  <${DraftInput} type="number" min=${tileFloor(cfg.type)} max=${GRID_COLS} value=${cfg.h} title="Height (cells)"
+                    onCommit=${t => setGaugeSize(cfg.id, cfg.w, parseInt(t))} style="width:5em;padding:5px 6px" />
                 ` : html`
-                  <input type="number" min=${tileFloor(cfg.type)} max=${GRID_COLS} value=${cfg.w} title="Size (cells, square)"
-                    onchange=${e => setGaugeSize(cfg.id, parseInt(e.target.value), parseInt(e.target.value))} style="width:5em;padding:5px 6px" />
+                  <${DraftInput} type="number" min=${tileFloor(cfg.type)} max=${GRID_COLS} value=${cfg.w} title="Size (cells, square)"
+                    onCommit=${t => setGaugeSize(cfg.id, parseInt(t), parseInt(t))} style="width:5em;padding:5px 6px" />
                   <span style="font-size:.72rem;color:var(--text3)">cells (of ${GRID_COLS})</span>
                 `}
               </div>
@@ -6082,8 +7124,8 @@ const Gauges = ({ dash = false }) => {
                   </div>
                   <div style="display:flex;gap:8px;align-items:center">
                     <label style="width:4.5em">Set to</label>
-                    <input id="gauge-setto" type="number" step="any" value=${cfg.value != null ? cfg.value : ''}
-                      oninput=${e => { const n = parseFloat(e.target.value); updateGaugeConfig(cfg.id, 'value', isNaN(n) ? undefined : n); }}
+                    <${DraftInput} id="gauge-setto" type="number" step="any" value=${cfg.value != null ? cfg.value : ''}
+                      onInput=${t => { const n = parseFloat(t); updateGaugeConfig(cfg.id, 'value', isNaN(n) ? undefined : n); }}
                       style="width:8em;padding:5px 6px" />
                   </div>
                   <p style="font-size:.72rem;color:var(--text3);margin:0">Pressing the button runs <b>set ${cfg.param || '…'} ${cfg.value != null ? cfg.value : '…'}</b>. The change is live immediately but not saved to flash — use the Parameters tab to save permanently.</p>
@@ -6124,12 +7166,12 @@ const Gauges = ({ dash = false }) => {
                   </div>
                   <div style="display:flex;gap:8px;align-items:center">
                     <label style="width:4.5em">On</label>
-                    <input type="number" step="any" value=${cfg.onValue != null ? cfg.onValue : ''}
-                      oninput=${e => { const n = parseFloat(e.target.value); updateGaugeConfig(cfg.id, 'onValue', isNaN(n) ? undefined : n); }}
+                    <${DraftInput} type="number" step="any" value=${cfg.onValue != null ? cfg.onValue : ''}
+                      onInput=${t => { const n = parseFloat(t); updateGaugeConfig(cfg.id, 'onValue', isNaN(n) ? undefined : n); }}
                       style="width:6em;padding:5px 6px" />
                     <label>Off</label>
-                    <input type="number" step="any" value=${cfg.offValue != null ? cfg.offValue : ''}
-                      oninput=${e => { const n = parseFloat(e.target.value); updateGaugeConfig(cfg.id, 'offValue', isNaN(n) ? undefined : n); }}
+                    <${DraftInput} type="number" step="any" value=${cfg.offValue != null ? cfg.offValue : ''}
+                      onInput=${t => { const n = parseFloat(t); updateGaugeConfig(cfg.id, 'offValue', isNaN(n) ? undefined : n); }}
                       style="width:6em;padding:5px 6px" />
                   </div>
                   <p style="font-size:.72rem;color:var(--text3);margin:0">The switch position follows the parameter's live value, so it shows the inverter's real state. Change is live immediately, not saved to flash.</p>
@@ -6187,16 +7229,38 @@ const Gauges = ({ dash = false }) => {
                 </div>
                 <div style="display:flex;gap:8px;align-items:center">
                   <label style="width:4.5em">Formula</label>
-                  <input id="gauge-calc" type="text" value=${cfg.calc || ''} placeholder="(optional — e.g. udc*idc/1000)" maxlength="60"
+                  <input id="gauge-calc" type="text" value=${cfg.calc || ''} placeholder="(optional — e.g. udc*idc/1000)" maxlength="120"
+                    title="+ - * / % ( ) and abs min max sqrt round floor ceil pow, mod(a,b) (always 0..b), wrap180(angle) (to -180..180), sin cos (degrees)"
                     oninput=${e => updateGaugeConfig(cfg.id, 'calc', e.target.value || undefined)} style="flex:1;padding:5px 8px;font-family:var(--mono)" />
                 </div>
                 ${cfg.calc ? html`
+                  ${(() => {
+                    // What's wrong with the formula, or what it gives now
+                    const c = calcParse(cfg.calc);
+                    const unknown = c.ids && spotNames.length ? c.ids.filter(n => !spotNames.includes(n)) : [];
+                    // The stream pauses while this dialog is open: use the last streamed
+                    // values, else the main poll's
+                    const vals = {};
+                    for (const n of c.ids || []) {
+                      const sv = state.spotValues && state.spotValues[n];
+                      vals[n] = n in lastVals.current ? lastVals.current[n] : sv ? parseFloat(sv.value) : NaN;
+                    }
+                    const v = c.f ? calcEval(cfg.calc, vals) : NaN;
+                    const [msg, col] = c.error ? [c.error, 'var(--red)']
+                      : unknown.length ? ['Unknown value' + (unknown.length > 1 ? 's' : '') + ': ' + unknown.join(', '), 'var(--amber)']
+                      : isFinite(v) ? ['= ' + Number(v.toPrecision(6)), 'var(--green)']
+                      : ['No result yet (waiting for values, or not a number)', 'var(--text3)'];
+                    return html`<p id="gauge-calc-status" style=${'margin:0 0 0 calc(4.5em + 8px);font-size:.75rem;font-family:var(--mono);color:' + col}>${msg}</p>`;
+                  })()}
                   <div style="display:flex;gap:8px;align-items:center">
                     <label style="width:4.5em">Unit</label>
                     <input type="text" value=${cfg.unit || ''} placeholder="kW" maxlength="8"
                       oninput=${e => updateGaugeConfig(cfg.id, 'unit', e.target.value || undefined)} style="width:6em;padding:5px 8px" />
                     <span style="font-size:.72rem;color:var(--text3)">computed from spot values — overrides Value</span>
                   </div>
+                  <p id="gauge-calc-help" style="margin:0;font-size:.72rem;color:var(--text3)">
+                    <code>+ - * / %</code>, <code>abs min max sqrt round floor ceil pow</code>, <code>mod(a,b)</code> (always 0…b), <code>wrap180(angle)</code> (to −180…180), <code>sin cos</code> (degrees)
+                  </p>
                 ` : ''}
                 ${cfg.type === 'text' ? html`
                   <div style="display:flex;gap:8px;align-items:center">
@@ -6205,6 +7269,11 @@ const Gauges = ({ dash = false }) => {
                       oninput=${e => updateGaugeConfig(cfg.id, 'text', e.target.value)} style="flex:1;padding:5px 8px" />
                   </div>
                   <p style="font-size:.72rem;color:var(--text3);margin:0">Leave Text empty to show the selected value as large text; set it for a static caption (section headers etc.).</p>
+                  <label style="display:flex;gap:8px;align-items:center;cursor:pointer">
+                    <span style="width:4.5em">Badge</span>
+                    <input type="checkbox" id="gauge-badge" checked=${!!cfg.badge} onchange=${e => updateGaugeConfig(cfg.id, 'badge', e.target.checked ? true : undefined)} style="width:auto" />
+                    <span style="font-size:.72rem;color:var(--text3)">name, value and unit in a small pill — readable over a background picture</span>
+                  </label>
                 ` : ''}
                 ${cfg.type === 'line' ? html`
                   <div style="display:flex;gap:8px;align-items:center">
@@ -6219,12 +7288,12 @@ const Gauges = ({ dash = false }) => {
                   ${cfg.name2 && html`
                     <div style="display:flex;gap:8px;align-items:center">
                       <label style="width:4.5em">2nd min</label>
-                      <input id="gauge-min2" type="number" step="any" value=${cfg.min2 != null ? cfg.min2 : ''} placeholder="(1st)"
-                        oninput=${e => { const n = parseFloat(e.target.value); updateGaugeConfig(cfg.id, 'min2', isNaN(n) ? undefined : n); }}
+                      <${DraftInput} id="gauge-min2" type="number" step="any" value=${cfg.min2 != null ? cfg.min2 : ''} placeholder="(1st)"
+                        onInput=${t => { const n = parseFloat(t); updateGaugeConfig(cfg.id, 'min2', isNaN(n) ? undefined : n); }}
                         style="width:6em;padding:5px 6px" />
                       <label>Max</label>
-                      <input id="gauge-max2" type="number" step="any" value=${cfg.max2 != null ? cfg.max2 : ''} placeholder="(1st)"
-                        oninput=${e => { const n = parseFloat(e.target.value); updateGaugeConfig(cfg.id, 'max2', isNaN(n) ? undefined : n); }}
+                      <${DraftInput} id="gauge-max2" type="number" step="any" value=${cfg.max2 != null ? cfg.max2 : ''} placeholder="(1st)"
+                        onInput=${t => { const n = parseFloat(t); updateGaugeConfig(cfg.id, 'max2', isNaN(n) ? undefined : n); }}
                         style="width:6em;padding:5px 6px" />
                     </div>
                     <p style="font-size:.72rem;color:var(--text3);margin:0">Scale for the second series, drawn on the right of the graph. Leave blank to share the main scale (left).</p>
@@ -6239,19 +7308,19 @@ const Gauges = ({ dash = false }) => {
                       minus be typed — a hard 0 fallback reset the field and ate
                       the '-' (couldn't enter negative ranges) */ ''}
                   <label style="width:4.5em">Min</label>
-                  <input id="gauge-min" type="number" value=${cfg.min != null ? cfg.min : ''}
-                    oninput=${e => { const n = parseFloat(e.target.value); updateGaugeConfig(cfg.id, 'min', isNaN(n) ? undefined : n); }} style="width:6em;padding:5px 6px" step="any" />
+                  <${DraftInput} id="gauge-min" type="number" value=${cfg.min != null ? cfg.min : ''}
+                    onInput=${t => { const n = parseFloat(t); updateGaugeConfig(cfg.id, 'min', isNaN(n) ? undefined : n); }} style="width:6em;padding:5px 6px" step="any" />
                   <label>Max</label>
-                  <input id="gauge-max" type="number" value=${cfg.max != null ? cfg.max : ''}
-                    oninput=${e => { const n = parseFloat(e.target.value); updateGaugeConfig(cfg.id, 'max', isNaN(n) ? undefined : n); }} style="width:6em;padding:5px 6px" step="any" />
+                  <${DraftInput} id="gauge-max" type="number" value=${cfg.max != null ? cfg.max : ''}
+                    onInput=${t => { const n = parseFloat(t); updateGaugeConfig(cfg.id, 'max', isNaN(n) ? undefined : n); }} style="width:6em;padding:5px 6px" step="any" />
                 </div>
                 ${cfg.type === 'slider' ? decimalsRow : ''}
               `}
               ${((cfg.type || 'radial') === 'radial' || cfg.type === 'bar') && html`
                 <div style="display:flex;gap:8px;align-items:center">
                   <label style="width:4.5em">Centre</label>
-                  <input type="number" step="any" value=${cfg.center != null ? cfg.center : ''} placeholder="(min)"
-                    oninput=${e => { const n = parseFloat(e.target.value); updateGaugeConfig(cfg.id, 'center', isNaN(n) ? undefined : n); }}
+                  <${DraftInput} type="number" step="any" value=${cfg.center != null ? cfg.center : ''} placeholder="(min)"
+                    onInput=${t => { const n = parseFloat(t); updateGaugeConfig(cfg.id, 'center', isNaN(n) ? undefined : n); }}
                     style="width:6em;padding:5px 6px" />
                   <span style="font-size:.72rem;color:var(--text3)">gauge sweeps from this value both ways — e.g. 0 on a power gauge</span>
                 </div>
@@ -6280,16 +7349,23 @@ const Gauges = ({ dash = false }) => {
                   <input id="gauge-peak" type="checkbox" checked=${!!cfg.peak} onchange=${e => updateGaugeConfig(cfg.id, 'peak', e.target.checked || undefined)} style="width:auto" />
                   <span style="font-size:.72rem;color:var(--text3)">hold a marker at the session's highest value (and lowest, on centred gauges)</span>
                 </label>
-                ${(cfg.type || 'radial') === 'radial' && html`
+                ${(() => {
+                  // Style: the default fill, or an alternative look; Zones
+                  // reads its bands from Warn, so it nudges toward setting one
+                  const radial = (cfg.type || 'radial') === 'radial';
+                  const opts = radial
+                    ? [['', 'Filled arc'], ['needle', 'Needle dial'], ['segments', 'Segmented'], ['zones', 'Zone track']]
+                    : [['', 'Filled bar'], ['segments', 'Segmented LED'], ['zones', 'Zone bands']];
+                  return html`
                   <div style="display:flex;gap:8px;align-items:center">
                     <label style="width:4.5em">Style</label>
-                    <select id="gauge-style" value=${cfg.gstyle || 'arc'} onchange=${e => updateGaugeConfig(cfg.id, 'gstyle', e.target.value === 'needle' ? 'needle' : undefined)}
+                    <select id="gauge-style" value=${cfg.gstyle || ''} onchange=${e => updateGaugeConfig(cfg.id, 'gstyle', e.target.value || undefined)}
                       style="width:auto;min-width:9.5em;padding:5px 30px 5px 8px">
-                      <option value="arc">Filled arc</option>
-                      <option value="needle">Needle dial</option>
+                      ${opts.map(([v, label]) => html`<option key=${v} value=${v}>${label}</option>`)}
                     </select>
                   </div>
-                `}
+                  ${cfg.gstyle === 'zones' && cfg.warn == null && html`<p style="font-size:.72rem;color:var(--text3);margin:0">Set Warn ≥ to get caution and danger bands — without it the track is one band.</p>`}`;
+                })()}
               `}
               ${cfg.type === 'indicator' && html`
                 <label style="display:flex;gap:8px;align-items:center;cursor:pointer">
@@ -6297,12 +7373,17 @@ const Gauges = ({ dash = false }) => {
                   <input type="checkbox" checked=${!!cfg.invert} onchange=${e => updateGaugeConfig(cfg.id, 'invert', e.target.checked)} style="width:auto" />
                   <span style="font-size:.72rem;color:var(--text3)">lamp lit while the value is OFF</span>
                 </label>
+                <label style="display:flex;gap:8px;align-items:center;cursor:pointer">
+                  <span style="width:4.5em">Lamp only</span>
+                  <input type="checkbox" id="gauge-lamp-only" checked=${!!cfg.lampOnly} onchange=${e => updateGaugeConfig(cfg.id, 'lampOnly', e.target.checked ? true : undefined)} style="width:auto" />
+                  <span style="font-size:.72rem;color:var(--text3)">no name or ON/OFF text — with Clear, just the light (e.g. over a background picture)</span>
+                </label>
                 <p style="font-size:.72rem;color:var(--text3);margin:0">The lamp lights in the chosen colour when the value rises past the midpoint between Min and Max — e.g. Min 0 / Max 1 switches at 0.5. Set Min = Max to light only on exactly that value (e.g. 3 and 3 for opmode 3).</p>`}
               ${cfg.type === 'line' && html`
                 <div style="display:flex;gap:8px;align-items:center">
                   <label style="width:4.5em">Points</label>
-                  <input type="number" min="5" max="500" value=${cfg.points || 20}
-                    oninput=${e => updateGaugeConfig(cfg.id, 'points', Math.max(5, Math.min(500, parseInt(e.target.value) || 20)))}
+                  <${DraftInput} type="number" min="5" max="500" value=${cfg.points || 20}
+                    onCommit=${t => updateGaugeConfig(cfg.id, 'points', Math.max(5, Math.min(500, parseInt(t) || 20)))}
                     style="width:6em;padding:5px 6px" />
                   <label>Sample</label>
                   <select value=${String(cfg.sampleMs || 100)} onchange=${e => updateGaugeConfig(cfg.id, 'sampleMs', parseInt(e.target.value))}
@@ -6321,8 +7402,8 @@ const Gauges = ({ dash = false }) => {
                 <p class="modal-sect">Warning</p>
                 <div style="display:flex;gap:8px;align-items:center">
                   <label style="width:4.5em">Warn ≥</label>
-                  <input type="number" step="any" value=${cfg.warn != null ? cfg.warn : ''} placeholder="(off)"
-                    oninput=${e => { const n = parseFloat(e.target.value); updateGaugeConfig(cfg.id, 'warn', isNaN(n) ? undefined : n); }}
+                  <${DraftInput} type="number" step="any" value=${cfg.warn != null ? cfg.warn : ''} placeholder="(off)"
+                    onInput=${t => { const n = parseFloat(t); updateGaugeConfig(cfg.id, 'warn', isNaN(n) ? undefined : n); }}
                     style="width:6em;padding:5px 6px" />
                   <label>Colour</label>
                   <input type="color" value=${cfg.warnColor || '#f59e0b'} oninput=${e => updateGaugeConfig(cfg.id, 'warnColor', e.target.value)}
@@ -6353,11 +7434,11 @@ const Gauges = ({ dash = false }) => {
                 <p class="modal-sect">Status</p>
                 <div style="display:flex;gap:8px;align-items:center">
                   <label style="width:4.5em">Figures</label>
-                  <input id="status-figs" type="text" value=${(cfg.figs || []).join(', ')} placeholder=${getDashMetrics().join(', ')}
-                    onchange=${e => { const v = e.target.value.split(/[\s,]+/).filter(Boolean).slice(0, 6); updateGaugeConfig(cfg.id, 'figs', v.length ? v : undefined); }}
+                  <${DraftInput} id="status-figs" type="text" value=${(cfg.figs || []).join(', ')} placeholder=${getDashMetrics().join(', ')}
+                    onCommit=${t => { const v = t.split(/[\s,]+/).filter(Boolean).slice(0, 6); updateGaugeConfig(cfg.id, 'figs', v.length ? v : undefined); }}
                     style="flex:1;padding:5px 8px;font-family:var(--mono)" />
                 </div>
-                <p style="font-size:.72rem;color:var(--text3);margin:0">Spot values shown under the state, comma separated. Empty uses the Dashboard metrics from Settings.</p>`}
+                <p style="font-size:.72rem;color:var(--text3);margin:0">Spot values shown under the state, comma separated. Empty shows the default (${getDashMetrics().join(', ')}).</p>`}
               ${cfg.type === 'actions' && html`
                 <p class="modal-sect">Buttons</p>
                 ${(state.backendPc ? DASH_ACTIONS.filter(a => a.id !== 'reboot') : DASH_ACTIONS).map(a => {
@@ -6370,6 +7451,7 @@ const Gauges = ({ dash = false }) => {
                       updateGaugeConfig(cfg.id, 'btns', next);
                     }} />${a.label}</label>`;
                 })}`}
+              ${cfg.type === 'image' && html`<${ImageSettings} cfg=${cfg} update=${(f, v) => updateGaugeConfig(cfg.id, f, v)} />`}
               ${cfg.type === 'metric' && html`
                 <label style="display:flex;gap:8px;align-items:center;cursor:pointer">
                   <span style="width:4.5em">Spark</span>
@@ -6457,7 +7539,7 @@ const App = () => {
   // Load CAN settings on mount
   useEffect(() => {
     fetch('/version').then(r => r.text()).then(v => dispatch({ type: 'SET_WEB_VERSION', payload: v.trim() })).catch(() => {});
-    fetch('/settings').then(r => r.json()).then(data => {
+    bootFetch('/settings').then(r => r.json()).then(data => {
       const mode = data.can_mode === true;
       const nodeId = data.can_node_id || 1;
       dispatch({ type: 'SET_CAN_CONFIG', payload: { canMode: mode, canNodeId: nodeId, backendPc: data.backend === 'pc' } });
@@ -6637,10 +7719,7 @@ const LoginScreen = ({ note }) => {
   return html`
     <main id="login" class="login-wrap">
       <form class="login-card" onsubmit=${submit} autocomplete="on">
-        <svg class="login-logo" viewBox="0 0 48 48" aria-hidden="true">
-          <circle cx="24" cy="24" r="21.4" fill="none" stroke="currentColor" stroke-width="2.4" opacity=".5" />
-          <path fill="none" stroke="#5b9dff" stroke-width="2.4" stroke-linecap="round" d="M6 24 C 12 11, 18 11, 24 24 C 30 37, 36 37, 42 24" />
-        </svg>
+        <${LogoMark} idp="login" cls="login-logo" />
         <h1>Sign in</h1>
         <p class="login-sub">OpenInverter web interface</p>
         ${note && html`<p class="login-note" role="status">${note}</p>`}
@@ -6681,6 +7760,22 @@ const Root = () => {
   if (view.view === 'app') return html`<${App} />`;
   return html`<div class="auth-loading"><div class="css-spinner css-spinner-lg"></div></div>`;
 };
+
+// What the first screen needs before it can show a live value — the device
+// settings (stream port) and, for a gauge page or the Dashboard, the layout —
+// is asked for now, alongside /auth/state, instead of a round trip later
+// once the app has mounted: far from the device that's a visible wait.
+// Each reply is used once, and only if it came back OK.
+const bootFetches = {};
+const bootPrefetch = (path) => { bootFetches[path] = _rawFetch(path, { headers: { 'X-OI-Auth': '1' } }).catch(() => null); };
+const bootFetch = async (path) => {
+  const pending = bootFetches[path];
+  delete bootFetches[path];
+  const r = pending && await pending;
+  return (r && r.ok) ? r : fetch(path);
+};
+bootPrefetch('/settings');
+if (['dashboard', 'gauges'].includes(parseHash().tab || 'dashboard')) bootPrefetch('/gauges.json');
 
 // ==================== Mount ====================
 render(html`<${Root} />`, document.body);

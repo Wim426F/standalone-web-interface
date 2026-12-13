@@ -196,6 +196,29 @@ void test_users_last_admin_and_self_protection()
   TEST_ASSERT_EQUAL_STRING("bob", s.users[0].name);
 }
 
+void test_users_clear_turns_sign_in_off()
+{
+  UserStore s = freshStore();
+  s.add("alice", "password1", ROLE_ADMIN);
+  s.add("bob", "password1", ROLE_OPERATOR);
+  s.clear();
+  TEST_ASSERT_EQUAL_UINT(0, s.count);
+  TEST_ASSERT_EQUAL_UINT(0, s.adminCount());
+  TEST_ASSERT_EQUAL_INT(-1, s.find("alice"));
+  TEST_ASSERT_EQUAL_INT(-1, s.verify("alice", "password1"));
+  // Nothing of the old hashes is left behind in the table
+  static const uint8_t zero[sizeof(User)] = { 0 };
+  TEST_ASSERT_EQUAL_MEMORY(zero, &s.users[0], sizeof(User));
+  TEST_ASSERT_EQUAL_MEMORY(zero, &s.users[1], sizeof(User));
+  char buf[64];
+  s.serialize(buf, sizeof(buf));
+  TEST_ASSERT_EQUAL_STRING("v1\n", buf);
+  // Back to the fresh-device rules: the next account must be an admin
+  TEST_ASSERT_EQUAL_INT(USER_FIRST_MUST_BE_ADMIN, s.add("bob", "password1", ROLE_VIEWER));
+  TEST_ASSERT_EQUAL_INT(USER_OK, s.add("carol", "password2", ROLE_ADMIN));
+  TEST_ASSERT_EQUAL_UINT(1, s.count);
+}
+
 void test_users_changes_bump_generation()
 {
   UserStore s = freshStore();
@@ -477,7 +500,8 @@ void test_staticPerm()
                          "/manifest.json", "/wifi.html", "/sw.js", "/docstrings.js" })
     TEST_ASSERT_EQUAL_INT_MESSAGE(PERM_PUBLIC, staticPerm(p), p);
   for (const char* p : { "/settings.json", "/presets.json", "/paramlog.json", "/uiprefs.json", "/firmware.bin",
-                         "/0000000001.bin", "/gauges-sample.json", "/notes.txt", "/manifest.json.bak", "/subscription.js" })
+                         "/0000000001.bin", "/gauges-sample.json", "/notes.txt", "/manifest.json.bak", "/subscription.js",
+                         "/img-logo.png", "/img-car.jpg", "/img-a.jpeg", "/img-a.webp", "/img-a.gif", "/img-a.png.gz" })
     TEST_ASSERT_EQUAL_INT_MESSAGE(PERM_READ, staticPerm(p), p);
   for (const char* p : { "", "app.js", "/../x", "/a\\b", "/a\nb" })
     TEST_ASSERT_EQUAL_INT_MESSAGE(PERM_DENY, staticPerm(p), p);
@@ -487,12 +511,15 @@ void test_staticPerm()
 void test_filePerm()
 {
   for (const char* p : { "favorites.json", "/gauges.json", "presets.json", "paramlog.json", "uiprefs.json",
-                         "/stm32_sine.bin", "virtualvals.json", "subscription.js", "/subscription.js.gz" })
+                         "/stm32_sine.bin", "virtualvals.json", "subscription.js", "/subscription.js.gz",
+                         "img-logo.png", "/img-car.jpg", "/img-a.webp", "/img-a.gif" })
     TEST_ASSERT_EQUAL_INT_MESSAGE(PERM_WRITE, filePerm(p), p);
   // An operator must not be able to replace the UI (stored script against
   // the next admin) or the settings file
   for (const char* p : { "app.js", "/app.js.gz", "index.html", "/", "style.css", "sw.js", "manifest.json",
-                         "settings.json", "/settings.json.gz", "/x/subscription.js" })
+                         "settings.json", "/settings.json.gz", "/x/subscription.js",
+                         // only raster pictures under the img- prefix are data
+                         "/img-x.svg", "/img-x.js", "/img-.png", "/logo.png", "/x/img-a.png", "icon-180.png" })
     TEST_ASSERT_EQUAL_INT_MESSAGE(PERM_ADMIN, filePerm(p), p);
   TEST_ASSERT_EQUAL_INT(PERM_ADMIN, filePerm(std::string(100, 'a').c_str()));
   TEST_ASSERT_EQUAL_INT(PERM_DENY, filePerm("a\nb"));
@@ -675,6 +702,7 @@ int main(int, char**)
   RUN_TEST(test_users_first_must_be_admin);
   RUN_TEST(test_users_verify_and_salt);
   RUN_TEST(test_users_last_admin_and_self_protection);
+  RUN_TEST(test_users_clear_turns_sign_in_off);
   RUN_TEST(test_users_changes_bump_generation);
   RUN_TEST(test_users_full);
   RUN_TEST(test_users_serialize_roundtrip);

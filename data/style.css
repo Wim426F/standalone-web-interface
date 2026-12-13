@@ -350,8 +350,11 @@ input:checked + .slider::before { transform: translateX(14px); }
 .dash-box {
   flex: 1; min-width: 0; padding: 1.25rem 1.5rem;
   position: relative;
+  /* No backdrop blur: an in-flow card only has the page behind it, and
+     Chrome's blur samples past the card's edge, so a card below another
+     showed a flickering light band along its top on every repaint.
+     Floating chrome (navbar, top bar, modals, toasts) keeps its blur */
   background: var(--card-bg);
-  backdrop-filter: blur(26px) saturate(125%); -webkit-backdrop-filter: blur(26px) saturate(125%);
   border: 1px solid var(--border);
   border-radius: var(--radius); box-shadow: var(--shadow);
   min-height: 160px; display: flex; flex-direction: column;
@@ -392,7 +395,7 @@ input:checked + .slider::before { transform: translateX(14px); }
 .hero-card { min-height: 0; gap: .9rem; }
 .hero-top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .hero-state { font-size: 2.1rem; font-weight: 800; letter-spacing: -.02em; line-height: 1.15; }
-.hero-sub { color: var(--text2); font-size: .85rem; margin: 0; }
+.hero-sub { color: var(--text2); font-size: .85rem; margin: 0; overflow-wrap: anywhere; }
 .hero-metrics { display: flex; gap: 2.2rem; flex-wrap: wrap; margin-top: .35rem; }
 .metric { display: flex; flex-direction: column; gap: 2px; min-width: 90px; }
 .metric-label { font: 600 .64rem/1.4 var(--mono); text-transform: uppercase; letter-spacing: .11em; color: var(--text3); }
@@ -446,6 +449,24 @@ button:disabled:hover { background: var(--ctl-bg); border-color: var(--border); 
   margin: 0 0 12px; break-inside: avoid;
   display: block; /* flex column boxes mis-measure inside CSS columns */
 }
+/* MQTT card: two-column form that folds to one column on a phone */
+.mqtt-help { font-size: .72rem; color: var(--text3); margin: 0 0 .5rem; }
+.mqtt-help:last-child { margin: .6rem 0 0; }
+.mqtt-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: .75rem; color: var(--text2); margin: 0 0 .6rem; }
+.mqtt-form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; margin: .6rem 0 0; }
+.mqtt-form > label { display: flex; flex-direction: column; gap: 3px; font-size: .75rem; color: var(--text2); min-width: 0; }
+.mqtt-form input[type=text], .mqtt-form input[type=password], .mqtt-form input[type=number] { width: 100%; box-sizing: border-box; }
+.mqtt-form .mqtt-wide { grid-column: 1 / -1; }
+.mqtt-form .mqtt-check { flex-direction: row; align-items: center; gap: 6px; }
+.mqtt-form .mqtt-check input { width: auto; }
+.mqtt-retain { display: flex; align-items: flex-end; }
+.mqtt-retain .toggle-row { width: 100%; }
+.mqtt-warn { color: var(--tone-warn); font-size: .72rem; margin: 0; }
+.mqtt-actions { display: flex; align-items: center; gap: 10px; margin-top: .6rem; }
+.mqtt-actions button { font-size: .75rem; padding: 4px 14px; }
+.mqtt-ok { color: var(--accent); font-size: .75rem; font-weight: 600; }
+.mqtt-err { color: var(--red); font-size: .75rem; }
+@media (max-width: 480px) { .mqtt-form { grid-template-columns: 1fr; } }
 .settings-subhead {
   font-size: .68rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em;
   color: var(--text3); margin: .6rem 0 .35rem;
@@ -503,6 +524,27 @@ button:disabled:hover { background: var(--ctl-bg); border-color: var(--border); 
 .bar-gauge.vert .bar-hi { left: 50%; transform: translateX(-50%); top: 2px; }
 /* peak-hold marker: where the session's highest (lowest) value reached */
 .bar-gauge .bar-peak-tick { position: absolute; background: var(--text); opacity: .5; }
+/* Segmented: LED blocks with a small gap; lit ones take their --seg colour.
+   The blocks and bands sit in full-size wrappers (one per style) */
+.bar-gauge .bar-segs, .bar-gauge .bar-zones { position: absolute; inset: 0; }
+.bar-gauge.bar-segmented { background: transparent; border-color: transparent; }
+.bar-gauge .bar-seg { position: absolute; border-radius: 3px; background: color-mix(in srgb, var(--text) 13%, transparent); transition: background .2s; }
+.bar-gauge.horiz .bar-seg { top: 0; bottom: 0; border-left: 2px solid transparent; border-right: 2px solid transparent; background-clip: padding-box; }
+.bar-gauge.vert .bar-seg { left: 0; right: 0; border-top: 2px solid transparent; border-bottom: 2px solid transparent; background-clip: padding-box; }
+.bar-gauge .bar-seg.on { background-color: var(--seg); box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }
+/* A tall horizontal segmented bar puts its blocks in the lower half and the
+   value and end labels above them, clear of the bright blocks */
+.bar-gauge.seg-split .bar-seg { top: 50%; }
+.bar-gauge.seg-split .bar-val { bottom: 50%; }
+.bar-gauge.seg-split .bar-end { bottom: auto; top: 2px; }
+.bar-gauge.bar-segmented:not(.seg-split) .bar-val { text-shadow: 0 0 4px var(--bg), 0 0 10px var(--bg); }
+/* Zones: caution/danger bands along the top (or left) edge, a marker at the value */
+.bar-gauge .bar-zone { position: absolute; opacity: .75; }
+.bar-gauge.horiz .bar-zone { top: 0; height: 22%; }
+.bar-gauge.vert .bar-zone { left: 0; width: 22%; }
+.bar-gauge .bar-marker { position: absolute; background: var(--text); border-radius: 2px; transition: left .3s ease, bottom .3s ease; }
+.bar-gauge.horiz .bar-marker { top: 0; bottom: 0; width: 4px; margin-left: -2px; }
+.bar-gauge.vert .bar-marker { left: 0; right: 0; height: 4px; margin-bottom: -2px; }
 .bar-gauge.horiz .bar-peak-tick { top: 0; bottom: 0; width: 2px; margin-left: -1px; }
 .bar-gauge.vert .bar-peak-tick { left: 0; right: 0; height: 2px; margin-bottom: -1px; }
 
@@ -599,7 +641,7 @@ td { font-variant-numeric: tabular-nums; }
 
 /* Spot values columns */
 #spotValues td.sv-name { font-weight: 500; overflow-wrap: anywhere; }
-#spotValues td.sv-val { font-family: var(--num); font-weight: 600; color: var(--accent); }
+#spotValues td.sv-val { font-family: var(--num); font-weight: 600; color: var(--accent); overflow-wrap: anywhere; }
 #spotValues td.sv-unit { color: var(--text3); font-size: .78rem; }
 #spotValues td.sv-spark { color: var(--accent); opacity: .75; padding: 2px 8px; }
 #spotValues td.sv-spark .spark { display: block; }
@@ -719,6 +761,11 @@ td { font-variant-numeric: tabular-nums; }
 .svg-gauge { position: relative; width: 230px; height: 230px; margin: 0 auto; }
 .svg-gauge svg { display: block; }
 .g-track { fill: none; stroke: var(--surface3); stroke-width: 13; stroke-linecap: round; }
+/* Segmented and Zone track radials: blocks and bands are plain arcs */
+.g-seg { transition: stroke .2s; }
+/* unlit blocks: a faint tint of the text colour, visible in either theme */
+.g-seg:not(.on) { stroke: color-mix(in srgb, var(--text) 13%, transparent); }
+.g-zone { opacity: .75; }
 .g-value {
   fill: none; stroke-width: 13; stroke-linecap: round;
   transition: stroke-dasharray .14s linear, stroke-dashoffset .14s linear, opacity .2s;
@@ -739,6 +786,9 @@ td { font-variant-numeric: tabular-nums; }
 }
 .g-val { font-family: var(--num); font-variant-numeric: tabular-nums; font-size: 2.1rem; font-weight: 650; line-height: 1.1; }
 .g-unit { font-size: .8rem; color: var(--text2); margin-top: 2px; }
+/* peak-hold lows and highs under the value */
+.g-peaks { display: flex; gap: .7em; justify-content: center; margin-top: 2px; font-family: var(--num); color: var(--text3); white-space: nowrap; line-height: 1.1; }
+.bar-gauge .bar-val .g-peaks { position: absolute; left: 0; right: 0; bottom: 3px; margin: 0; }
 .g-enum { color: var(--accent); font-weight: 600; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .g-min, .g-max {
   position: absolute; bottom: 22px;
@@ -806,13 +856,30 @@ td { font-variant-numeric: tabular-nums; }
   .hero-metrics { gap: 1.2rem; }
   .metric-value { font-size: 1.35rem; }
 }
+/* new CAN mappings and virtual values: each row is a labelled grid that
+   wraps to the width it has, so no window size scrolls it sideways */
+table.canmap-new, table.canmap-new tbody { display: block; width: 100% !important; }
+table.canmap-new thead { display: none; }
+table.canmap-new tr { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 124px)); gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+table.canmap-new td { display: block; padding: 0; border: 0; }
+table.canmap-new td:first-child { grid-column: span 2; }
+table.canmap-new td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 3px; font-size: .65rem; text-transform: uppercase; letter-spacing: .04em; color: var(--text3); }
+table.canmap-new input:not([type=checkbox]), table.canmap-new select { width: 100% !important; box-sizing: border-box; }
+table.canmap-new td { text-align: left !important; }
+table.canmap-new td.canmap-del { align-self: end; justify-self: end; }
+
 @media (max-width: 600px) {
   .small-modal-container, .large-modal-container, .can-mapping-modal-container { width: 95vw; }
+  /* the device's mappings: six columns plus remove fit at phone width */
+  table.canmap-list th, table.canmap-list td { padding-left: 4px; padding-right: 4px; }
+  table.canmap-list th:first-child { min-width: 0 !important; }
   /* the gauge editor's actions bar wraps to a full-width row on phones and
      eats most of the screen — drop the explanatory help text there */
   .edit-help { display: none; }
   table { font-size: .8rem; }
-  #spotValues { font-size: .9rem; }
+  /* full width whatever the layout, so long names wrap instead of
+     stretching the table past the screen */
+  #spotValues { font-size: .9rem; width: 100% !important; }
   thead th, tbody td { padding: 6px 6px; }
   /* compact fixed columns so names get the space (!important beats the
      inline header widths) */
@@ -825,6 +892,7 @@ td { font-variant-numeric: tabular-nums; }
   #spotValuesWrap.multi-col #spotValues td.sv-val { width: 70px; }
   #spotValuesWrap.multi-col #spotValues td.sv-spark { width: 58px; }
   #spotValuesWrap.multi-col #spotValues td.sv-unit { width: 34px; }
+  #spotValuesWrap.multi-col #spotValues td.sv-val.sv-wide { width: 162px; }
   #spotValues td.sv-spark { padding: 2px 2px; }
   #spotValues td.sv-spark .spark { width: 100%; height: auto; }
 }
@@ -851,6 +919,8 @@ td { font-variant-numeric: tabular-nums; }
 #spotValuesWrap.multi-col #spotValues td.sv-val { width: 100px; }
 #spotValuesWrap.multi-col #spotValues td.sv-spark { width: 76px; }
 #spotValuesWrap.multi-col #spotValues td.sv-unit { width: 44px; }
+/* enum/bitmask text spans the value, sparkline and unit columns */
+#spotValuesWrap.multi-col #spotValues td.sv-val.sv-wide { width: 220px; }
 
 /* ==================== Gauges grid (GridStack) ==================== */
 .gauges-view .grid-stack { min-height: 220px; }
@@ -866,7 +936,34 @@ td { font-variant-numeric: tabular-nums; }
 .gauge-tile-name { font-weight: 600; font-size: .82rem; margin: 2px 0; max-width: 95%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* transparent tiles: the gauge floats on the page with no card chrome
    (the edit-mode dashed outline still shows, so they stay manipulable) */
-.gauge-tile.tile-clear { background: transparent; border-color: transparent; }
+.gauge-tile.tile-clear { background: transparent; border-color: transparent; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
+/* Badge text tile: a small frosted pill in theme colours (it keeps them even
+   over a picture with "Text on it" set, since it brings its own card; these
+   resolve at the root, so a tile's ink override doesn't reach them) */
+:root { --badge-text: var(--text); --badge-text2: var(--text2); --badge-text3: var(--text3); }
+.tile-badge { display: inline-flex; flex-direction: column; align-items: center; gap: 1px; padding: .3em .8em .35em;
+  border-radius: .7em; line-height: 1.1; max-width: 100%; overflow: hidden; text-shadow: none;
+  background: color-mix(in srgb, var(--surface) 82%, transparent); border: 1px solid var(--border2);
+  backdrop-filter: blur(10px) saturate(130%); -webkit-backdrop-filter: blur(10px) saturate(130%);
+  box-shadow: 0 4px 14px rgba(0,0,0,.25); }
+.tile-badge .tb-name { font: 600 .48em/1.2 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--text3); white-space: nowrap; }
+.tile-badge .tb-val { font-family: var(--num); font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); white-space: nowrap; }
+.tile-badge .tb-unit { font-size: .55em; font-weight: 500; color: var(--text2); margin-left: .25em; }
+.gauge-tile.on-bg.ink-light .tile-badge, .gauge-tile.on-bg.ink-dark .tile-badge {
+  --text: var(--badge-text); --text2: var(--badge-text2); --text3: var(--badge-text3); }
+/* Clear tiles over a page background picture: text gets a soft halo so live
+   readouts stay legible on it; the background's "Text on it" can pin light
+   or dark text (a dark photo needs light text in either theme) */
+.gauge-tile.tile-clear.on-bg { text-shadow: 0 0 3px var(--bg), 0 0 8px var(--bg), 0 0 14px var(--bg); }
+.gauge-tile.tile-clear.on-bg.ink-light { --text: #f4f7fb; --text2: #d8dee7; --text3: #c2c9d4; color: var(--text);
+  text-shadow: 0 0 3px rgba(0,0,0,.85), 0 0 8px rgba(0,0,0,.6), 0 0 14px rgba(0,0,0,.45); }
+.gauge-tile.tile-clear.on-bg.ink-dark { --text: #111216; --text2: #3a3c44; --text3: #4a4d56; color: var(--text);
+  text-shadow: 0 0 3px rgba(255,255,255,.9), 0 0 8px rgba(255,255,255,.65), 0 0 14px rgba(255,255,255,.45); }
+/* Page background: behind the tiles, pinned to the grid's box (full width,
+   bg.rows x --gs-cell tall) so it moves and scales with them */
+.grid-stack > .page-bg { position: absolute; top: 0; left: 0; right: 0; z-index: 0; pointer-events: none; }
+.page-bg img { display: block; width: 100%; height: 100%; }
+.grid-stack > .page-bg-missing { position: absolute; top: 0; left: 0; margin: 4px 6px; font-size: .72rem; color: var(--text3); pointer-events: none; }
 /* view-mode gauge area: no text selection, so a mouse/touch page-swipe drag
    doesn't highlight tile labels/values as it moves. touch-action: pan-y keeps
    vertical scrolling but hands HORIZONTAL touch gestures to our swipe handler
@@ -1102,9 +1199,20 @@ button.danger { color: var(--red); background: color-mix(in srgb, var(--red) 7%,
   .wt-actions .widget-actions button { font-size: 0; gap: 0; padding: 6px 12px; }
   .wt-actions .widget-actions .btn-ic svg { width: 16px; height: 16px; }
 }
-/* Dashboard/gauge header: Record is a red dot in a ring; recording turns the
-   button red and the ring pulses */
-#rec-btn .btn-ic svg [fill="currentColor"] { fill: var(--red); }
+/* Image tiles: the picture takes the cell's size (zero flex basis, so it
+   never stretches the tile or makes it scroll, grid or phone stack alike)
+   and object-fit letterboxes or crops it into that box */
+.gauge-tile.widget-tile:has(.wt-image) { padding: 4px; overflow: hidden; }
+/* Clear: just the picture, edge to edge */
+.gauge-tile.widget-tile.tile-clear:has(.wt-image) { padding: 0; }
+.wt-image { gap: 4px; align-items: center; justify-content: center; }
+.wt-image .img-link { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; width: 100%; }
+.wt-image .img-pic { display: block; flex: 1 1 0; min-height: 0; width: 100%; height: 0; }
+.wt-image .img-caption { flex: none; max-width: 100%; font-size: .75rem; color: var(--text3); text-align: center;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wt-image .img-empty { text-align: center; }
+/* Dashboard/gauge header: Record is a dot in a ring, in the text colour
+   while idle; recording turns the button red and the ring pulses */
 #rec-btn.recording { color: var(--red); border-color: var(--red); }
 #rec-btn.recording .btn-ic svg { animation: pulse-dot 1.6s ease infinite; }
 /* stack layout: on phones a 'stack' page lists its tiles in reading order,
@@ -1135,12 +1243,28 @@ button.tablink:hover { border-color: transparent; }
 #gauges-head { justify-content: flex-end !important; }
 body.kiosk #topbar, body.kiosk #bottombar { display: none !important; }
 /* parameters set live but not saved to flash */
-.savebar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; padding: 10px 14px; margin-bottom: 12px;
-  border-radius: var(--radius-sm); border: 1px solid color-mix(in srgb, var(--amber) 34%, transparent); background: color-mix(in srgb, var(--amber) 9%, var(--surface)); }
-.savebar-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--amber); flex: 0 0 auto; }
-.savebar-sub { color: var(--text2); font-size: .8rem; }
-.savebar-actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
-.savebar-actions button { width: auto; }
+/* a slim strip that can fold into a pill: tweaking without saving is normal */
+.savebar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 6px 10px; padding: 4px 6px 4px 10px; margin-bottom: 8px;
+  max-width: 640px; font-size: .8rem; border-radius: 99px; border: 1px solid color-mix(in srgb, var(--amber) 34%, transparent); background: color-mix(in srgb, var(--amber) 9%, var(--surface)); }
+.savebar.min { padding: 0; border: 0; background: none; margin-bottom: 4px; }
+.savebar-pill { width: auto; display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; font-size: .72rem; font-weight: 600; border-radius: 99px;
+  border: 1px solid color-mix(in srgb, var(--amber) 34%, transparent); background: color-mix(in srgb, var(--amber) 12%, var(--surface)); color: var(--text); }
+.savebar-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); flex: 0 0 auto; }
+.savebar-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.savebar-sub { color: var(--text2); }
+.savebar-actions { margin-left: auto; display: flex; gap: 4px; flex: 0 0 auto; }
+.savebar-actions button { width: auto; padding: 2px 10px; font-size: .74rem; min-height: 0; border-radius: 99px; }
+.savebar-actions .savebar-hide { padding: 2px 8px; font-size: .9rem; line-height: 1; background: none; border-color: transparent; color: var(--text2); }
+/* bitmask parameters: set flags, opening to a checkbox per bit */
+.bitmask { display: inline-flex; flex-direction: column; gap: 4px; max-width: 18em; }
+.bitmask-sum { width: auto; display: inline-flex; align-items: center; gap: 8px; padding: 3px 8px; font: inherit; font-size: .8rem; text-align: left;
+  border: 1.5px solid var(--accent); border-radius: var(--radius-xs); background: var(--surface); color: var(--text); }
+.bitmask-names { overflow-wrap: anywhere; }
+.bitmask-num { color: var(--text3); font-size: .72rem; margin-left: auto; }
+.bitmask-list { display: flex; flex-direction: column; gap: 2px; padding: 4px 2px; }
+.bitmask-flag { display: flex; align-items: center; gap: 6px; font-size: .8rem; cursor: pointer; }
+.bitmask-flag input { margin: 0; }
+.bitmask-bit { color: var(--text3); font-size: .7rem; margin-left: auto; padding-left: 8px; }
 /* phone: a bottom tab bar; the sidebar becomes a drawer behind More */
 #bottombar, #nav-scrim { display: none; }
 .bb-item { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 48px; padding: 4px 0;
@@ -1168,7 +1292,9 @@ body.kiosk #topbar, body.kiosk #bottombar { display: none !important; }
   #content-wrapper { bottom: calc(62px + env(safe-area-inset-bottom)); }
   #topbar { padding: 8px 14px; min-height: 52px; margin-bottom: 10px; }
   .page-title { font-size: 1.1rem; }
-  .savebar { top: 0; }
+  .savebar { top: 0; padding: 2px 4px 2px 8px; font-size: .74rem; }
+  .savebar-sub { display: none; }
+  .savebar-actions button { padding: 2px 8px; font-size: .7rem; }
   /* gauge/dashboard header actions: icons only, so they stay on one row
      (the labels remain as aria-label and tooltip) */
   #gauges-head .hd-label { display: none; }
@@ -1176,3 +1302,35 @@ body.kiosk #topbar, body.kiosk #bottombar { display: none !important; }
   #gauges-head button { min-width: 40px; min-height: 36px; justify-content: center; padding: 4px 10px !important; }
   .readonly-bar { bottom: calc(70px + env(safe-area-inset-bottom)); }
 }
+
+/* Native controls (a select's popup list, scrollbars, date pickers) follow
+   the theme: without this the browser draws a light popup with the dark
+   theme's light text, so the options read washed out */
+:root { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { color-scheme: dark; } }
+option { background: var(--surface2); color: var(--text); }
+/* Group headings in the list (e.g. "Dashboard widgets"): a muted label on
+   the list's own background, not the browser's white strip */
+optgroup { background: var(--surface2); color: var(--text3); font-style: normal; font-weight: 600; }
+/* Chrome builds a select's popup from the select's own background colour: the
+   dark theme's translucent --ctl-bg made it fall back to its light palette
+   (white group headings, a pale highlight behind light text). A solid colour
+   that looks the same (the tint over the surface) keeps the popup dark */
+:root[data-theme="dark"] select:not(.styled) { background-color: color-mix(in srgb, #fff 5.5%, var(--surface)); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) select:not(.styled) { background-color: color-mix(in srgb, #fff 5.5%, var(--surface)); }
+}
+
+/* Files page: a compact list, Download beside Delete */
+.files-table tbody td { padding: 3px 10px; }
+.files-table .file-actions { display: flex; gap: 6px; justify-content: flex-start; white-space: nowrap; }
+.files-table .file-actions .butt, .files-table .file-actions button { padding: 3px 10px; font-size: .75rem; gap: 4px; text-decoration: none; }
+.files-table .files-group-head th { padding: 10px 10px 4px; background: transparent; border-bottom: 1px solid var(--border2); position: static; }
+.files-table .files-count { color: var(--text3); font-weight: 500; margin-left: 4px; }
+.files-table .file-size { color: var(--text2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.file-badge { display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 999px; font: 600 .62rem/1.6 var(--mono); letter-spacing: .04em; vertical-align: 1px; }
+.file-badge.original { color: var(--text3); background: color-mix(in srgb, var(--text) 7%, transparent); }
+.file-badge.modified { color: var(--amber); background: color-mix(in srgb, var(--amber) 14%, transparent); }
+.file-badge.missing { color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
+.files-table tr.file-missing td:first-child { color: var(--text3); }

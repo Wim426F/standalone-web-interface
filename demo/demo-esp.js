@@ -75,6 +75,20 @@
         const v = allValues(dt);
         return args.split(',').map(n => v[n.trim()] === undefined ? 'Unknown parameter' : fmt2(v[n.trim()].value)).join('\n') + '\n';
       }
+      case 'stream': {
+        // stream <n> <a,b,...>: n CSV rows sampled back-to-back, as the
+        // inverter's terminal does (a row every ~0.6 ms at 921600 baud)
+        const sp = args.indexOf(' ');
+        const reps = Math.max(1, Math.min(500, parseInt(args) || 1));
+        const names = sp > 0 ? args.slice(sp + 1).split(',').map(n => n.trim()) : [];
+        if (!names.length) return 'Usage: stream n val1,val2...\n';
+        let out = '';
+        for (let i = 0; i < reps; i++) {
+          const v = allValues(dt + i * 0.0006);
+          out += names.map(n => v[n] === undefined ? '0.00' : fmt2(v[n].value)).join(',') + '\n';
+        }
+        return out;
+      }
       case 'set': return setParam(args);
       case 'save': return 'Parameters saved';
       case 'load': return 'Parameters loaded';
@@ -86,8 +100,32 @@
       case 'stop': return 'Demo: the simulated inverter keeps running';
       case 'reset': return 'Demo: nothing to reset';
       case 'fastuart': return 'OK fast uart on';
+      case 'can': return uartCan(args);
       default: return 'Unknown command: ' + verb;
     }
+  }
+
+  // The inverter terminal's can command (libopeninv MapCan): first letter
+  // picks print / clear / del / tx / rx
+  function uartCan(args) {
+    const a = args.trim().split(/\s+/);
+    const op = (a[0] || '')[0];
+    if (op === 'p') {
+      return canMap.map(m => 'can ' + (m.isrx ? 'rx ' : 'tx ') + m.name + ' ' + m.cobid + ' ' + m.position + ' ' +
+        m.length + ' ' + m.gain.toFixed(2) + ' ' + m.offset + '\r\n').join('');
+    }
+    if (op === 'c') { canMap = []; return 'All message definitions cleared\r\n'; }
+    if (a.length < 2) return 'Missing argument\r\n';
+    if (!allValues()[a[1]]) return 'Unknown parameter\r\n';
+    if (op === 'd') {
+      const n = canMap.length;
+      canMap = canMap.filter(m => m.name !== a[1]);
+      return (n - canMap.length) + ' entries removed\r\n';
+    }
+    if ((op !== 't' && op !== 'r') || a.length < 5) return 'Missing argument\r\n';
+    canMap.push({ isrx: op === 'r', cobid: Number(a[2]) || 0, name: a[1], position: parseInt(a[3]) || 0,
+      length: parseInt(a[4]) || 0, gain: a[5] !== undefined ? (parseFloat(a[5]) || 0) : 1, offset: parseInt(a[6]) || 0 });
+    return 'CAN map successful\r\n';
   }
 
   function setParam(args) {
@@ -182,6 +220,12 @@
   // The device path a same-origin URL names, with or without the site's base
   const appPath = (u) => u.pathname.startsWith(BASE) ? '/' + u.pathname.slice(BASE.length) : u.pathname;
 
+  // Pictures the site ships for image tiles: /list offers them to pick,
+  // the static host serves them. Uploading images is not part of the demo
+  const SITE_IMAGES = ['example-badge.png', 'example-vehicle.webp'];
+  const isImageUpload = (body) => body instanceof FormData && [...body.values()].some(v =>
+    v && typeof v === 'object' && (/^image\//.test(v.type) || /\.(png|jpe?g|webp|gif|svg)$/i.test(v.name || '')));
+
   async function readUploads(body) {
     if (!(body instanceof FormData)) return;
     for (const [, v] of body.entries()) {
@@ -227,8 +271,15 @@
       case '/settings': return settingsReply(q);
       case '/version': return reply(D.webVersion);
       case '/otainfo': return reply({ version: D.webVersion, repo: D.repo, target: settings.arch });
-      case '/list': return reply([...files.keys()].map(name => ({ type: 'file', name })), 200, 'text/json');
+      case '/list': return reply([...new Set([...files.keys(), ...SITE_IMAGES])].map(name => ({ type: 'file', name })), 200, 'text/json');
+      // What the firmware image ships (fs_stage.py writes it on a device):
+      // here, the bundled pictures, sizes unknown
+      case '/fs-manifest.json': return reply({ v: 2, files: Object.fromEntries(SITE_IMAGES.map(n => [n, null])) }, 200, 'application/json');
       case '/edit':
+        if (method === 'POST' && isImageUpload(init && init.body)) {
+          notice('no image was uploaded');
+          return reply(DEMO_NO + ' (images cannot be uploaded here; pick one of the bundled ones)', 400);
+        }
         if (method === 'POST') { await readUploads(init && init.body); return reply(''); }
         if (method === 'DELETE') { files.delete(String(q.get('f') || '').replace(/^\/+/, '')); return reply(''); }
         if (method === 'PUT') { files.set(String(q.get('f') || '').replace(/^\/+/, ''), ''); return reply(''); }
@@ -241,6 +292,14 @@
       }
       case '/wifi-status': return reply({ sta_connected: true, rssi: D.wifi.rssi, ssid: D.wifi.staSSID, ip: D.wifi.ip,
         ap_active: !settings.ap_fallback, ap_clients: 0, ap_fallback: settings.ap_fallback }, 200, 'text/json');
+      // MQTT: shown as never set up; there's no broker to reach from a web page
+      case '/mqtt':
+        if (method === 'POST') return reply('{"error":"' + DEMO_NO + '"}', 400, 'application/json');
+        return reply({ enabled: false, host: '', port: 1883, user: '', pass_set: false, client_id: '', prefix: '', names: '',
+          interval: 5, retain: false, default_prefix: 'openinverter/inverter', default_client_id: 'inverter-demo' }, 200, 'application/json');
+      case '/mqtt/status':
+        return reply({ enabled: false, connected: false, state: 'disconnected', last_error: '', prefix: 'openinverter/inverter',
+          publish_count: 0, connect_count: 0, last_publish_age: null, unknown: [] }, 200, 'application/json');
       case '/set-can-node':
         if (q.has('id')) settings.can_node_id = parseInt(q.get('id')) || 1;
         return reply('{"nodeId":' + settings.can_node_id + '}', 200, 'text/json');

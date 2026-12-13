@@ -165,6 +165,9 @@ access point, device name (also the hostname), dark/light/system theme and accen
 colour, keep-screen-awake, and export/import of every layout and preference as
 one JSON file.
 
+**MQTT** - publish chosen spot values to a broker (Home Assistant, Node-RED)
+every 1-3600 s, with an online/offline status topic ([details](doc/MQTT.md)).
+
 **Users & access** - optional sign-in with viewer (read-only), operator and admin
 accounts, enforced by the module itself ([details](#users-and-access)).
 
@@ -175,6 +178,9 @@ accounts, enforced by the module itself ([details](#users-and-access)).
 ## On your phone
 
 The interface adapts to a phone and can be added to the home screen (PWA manifest, iOS standalone mode).
+The manifest asks for standalone display (full screen, no browser bars). Browsers that only
+install apps from https may still open a home-screen shortcut in a normal tab, since the ESP is
+served over plain http.
 
 <p align="center">
   <img src="doc/screenshots/mobile.jpg" alt="On a phone: dashboard, gauges, spot values and parameters">
@@ -223,7 +229,10 @@ another ESP32-S3 board matches before flashing it, or build your own environment
 CAN runs at 125k, 250k or 500k bit/s.
 
 Optional on the classic ESP32:
-- **SD card** (SDIO) for data logging - CLK 14, CMD 15, D0 2, D1 4, D2 12, D3 13
+- **SD card** (SDIO) for data logging - CLK 14, CMD 15, D0 2, D1 4, D2 12, D3 13. The module doesn't
+  look for a card unless told to (most boards have no slot, and some hang probing for one): turn on
+  **Settings → SD Card → Probe for an SD card at boot** and reboot. Builds can make probing the default
+  with `-D SD_DEFAULT_ENABLED=1`; a saved setting always wins.
 - **RTC** (PCF8523 as standard, anything RTClib supports with a sketch change) - SCL 22, SDA 21
 
 ### UART or CAN?
@@ -253,7 +262,7 @@ request needs a signed-in user, and you can add up to eight accounts with one of
 | **Admin** | Operator + user management, Wi-Fi and device settings, firmware updates (inverter and this module), ESP32 reboot, replacing the web interface's own files. |
 
 The module enforces this itself; the interface only greys out what your role can't use. A viewer
-can still type read-only terminal commands (`get`, `json`, `errors`, `stream`, `can list`), but every
+can still type read-only terminal commands (`get`, `json`, `errors`, `stream`, `can list`, `can print`), but every
 other command is refused. Scripts sign in with
 `curl -H 'X-OI-Auth: 1' -d user=NAME -d password=PASS -d token=1 -D - http://inverter.local/auth/login`
 and send the `X-OI-Token` reply header back as `Authorization: Bearer <token>`. (Requests that use
@@ -267,6 +276,10 @@ interface does, a page on another site can't.)
   flash - not in the filesystem, so they are never served, listed, exported or erased by an OTA update.
 - **While sign-in is on**, the network-flashing port (ArduinoOTA, `espota`) is switched off; update
   through the **Update** page as an admin instead.
+- **Turning sign-in off**: an admin can go back to no accounts with **Settings → Users & Access →
+  Turn off sign-in**, which asks for their password again and then deletes every user; the module
+  then behaves as it did before sign-in was set up (ArduinoOTA included). An admin can't remove
+  their own account or demote the last admin, so nobody is locked out while other users remain.
 - **Plain HTTP**: the module has no TLS, so passwords and session cookies cross the network
   unencrypted. Use sign-in on a network you trust (the module's own access point with a strong
   passphrase, or your own Wi-Fi), not on a public one.
@@ -388,7 +401,8 @@ Versions come from git tags (`git describe`) and show in the UI and at `/version
 - **Demo** - `npm run demo` builds and serves the live demo at http://127.0.0.1:8766/esp32-web-interface/;
   `npm run screenshots` regenerates the README pictures.
 - **Build targets** - `esp32_wemos` / `esp32_wemos_debug` (classic ESP32) and
-  `esp32_t2can` / `esp32_t2can_debug` (ESP32-S3).
+  `esp32_t2can` / `esp32_t2can_debug` (ESP32-S3). `esp32_weact_cli` is a bench build
+  with the [serial CANopen console](doc/SERIAL_CAN_CLI.md); it isn't released.
 - **Guides** - PlatformIO [setup](doc/PLATFORMIO_setup.md) · [usage](doc/PLATFORMIO_usage.md) ·
   [flashing walkthrough](doc/PLATFORMIO_flashing_esp32.md) ·
   [combined binary](doc/PLATFORMIO_usage.md#building-a-combined-binary-for-web-flasher);
@@ -396,7 +410,24 @@ Versions come from git tags (`git describe`) and show in the UI and at `/version
   the [web interface ↔ inverter protocol](PROTOCOL.md).
 
 After editing a file in `data/`, regenerate its `.gz` twin with `python gzip_assets.py` (any
-`pio run` does it too) and upload with `uploadfs` or the Update page.
+`pio run` does it too) and upload with `uploadfs` or the Update page. The SPIFFS image only
+carries the `.gz` of files that have one (`fs_stage.py` stages it in `.pio/fsdata`): the ESP
+always serves the gzip, so the raw sources stay in `data/` for the demo and tests.
+
+### Serial CANopen CLI
+
+CAN parameter reads/writes, node scanning, mappings, diagnostics and the CAN
+bootloader updater are also available without a GUI or Wi-Fi through the physical
+serial console. For the WeAct USB adapter, build `esp32_weact_cli`; automate it
+with `python tools/oi_cli.py --port COM27 help`.
+Maintenance commands require `OI_SERIAL_CONSOLE` and are off by default even
+in that build. An admin enables Settings → Device & Connection → serial access
+(which bypasses users and roles). Standard builds keep only `auth reset` recovery.
+See [Serial CANopen CLI](doc/SERIAL_CAN_CLI.md) for wiring, commands and framing.
+The CLI also controls SD logging, records selected CAN values as CSV and downloads
+closed SD files with chunk CRC checks (`sd`, `log`, and host `download` commands).
+Coding agents can use the [real ECU development workflow](doc/ECU_AGENT_GUIDE.md)
+for target identification, snapshots, controlled writes, flashing and recovery.
 
 ## Credits
 

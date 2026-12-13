@@ -31,6 +31,7 @@ export const ROUTES = [
   ['/version', M.ANY, PERM.READ],
   ['/otainfo', M.ANY, PERM.READ],
   ['/settings', M.GET, PERM.READ],
+  ['/mqtt/status', M.GET, PERM.READ],
   ['/favorites.json', M.ANY, PERM.READ],
   ['/gauges.json', M.ANY, PERM.READ],
   ['/plots.json', M.ANY, PERM.READ],
@@ -46,6 +47,7 @@ export const ROUTES = [
   ['/set-can-node', M.ANY, PERM.WRITE],
   ['/virtual-reload', M.ANY, PERM.WRITE],
   ['/settings', M.POST, PERM.ADMIN],
+  ['/mqtt', M.GET | M.POST, PERM.ADMIN],
   ['/wifi', M.ANY, PERM.ADMIN],
   ['/espupdate', M.POST, PERM.ADMIN],
   ['/espupdate-url', M.POST, PERM.ADMIN],
@@ -69,6 +71,7 @@ export function isUiAsset(path) {
   let p = path.endsWith('.gz') ? path.slice(0, -3) : path;
   if (p.length === 1) return true;
   if (p === '/subscription.js') return false;
+  if (/^\/img-.+\.(png|jpe?g|webp|gif)$/.test(p)) return false; // image-tile uploads are data
   return UI_EXTS.some(e => p.endsWith(e)) || p === '/manifest.json';
 }
 
@@ -293,6 +296,7 @@ export function createAuth(now = () => Date.now()) {
 
   return {
     enabled, users: () => users, find, add, remove, setRole, setPassword, verify,
+    removeAll: () => { users = []; }, // UserStore::clear (limiter and sessions are separate)
     createSession, findSession, revoke, revokeUser, revokeAll: () => { for (let i = 0; i < SESSION_MAX; i++) revoke(i); },
     session: (slot) => sessions[slot], alive, issueTicket, redeemTicket,
     allowed, failure, success,

@@ -30,6 +30,17 @@ const WRITE_CMDS = ['set fweak 50', 'save', 'load', 'defaults', 'start 2', 'stop
   'can clear', 'can tx udc 0x100 0 16 1', 'can rm 12544 1', 'get udc\nsave', 'json extra', 'unknowncmd'];
 const READ_CMDS = ['json', 'get udc,tmphs', 'errors', 'stream 3 udc', 'can list'];
 
+test('only admins can opt into the physical maintenance console', async ({ mock }) => {
+  await fetch(mock.url + '/__test/serial-build?enabled=1');
+  const users = await withUsers(mock);
+  for (const cookie of [users.oper, users.view]) {
+    expect((await mock.call('/settings?serial_console=1', { method: 'POST', cookie })).status).toBe(403);
+    expect((await mock.state()).settings.serial_console).toBe(false);
+  }
+  expect((await mock.call('/settings?serial_console=1', { method: 'POST', cookie: users.admin })).status).toBe(200);
+  expect((await mock.state()).settings.serial_console).toBe(true);
+});
+
 function sseStatus(port, query) {
   return new Promise((resolve, reject) => {
     const req = http.get({ host: '127.0.0.1', port, path: '/stream?' + query }, res => {
@@ -148,10 +159,12 @@ test.describe('Sign-in on: every entry point', () => {
   });
 
   test('an admin can do everything, including the UI files', async ({ mock }) => {
-    const { admin } = await withUsers(mock);
+    let { admin } = await withUsers(mock);
     for (const [path, bits] of writeRoutes) {
       const r = await mock.call(path, { method: methodFor(bits), cookie: admin });
       expect([401, 403], path).not.toContain(r.status);
+      // A web-interface update reboots the device, signing everyone out
+      if ((await mock.state()).sessions === 0) admin = (await mock.signIn(...ADMIN)).cookie;
     }
     const fd = new FormData();
     fd.append('updatefile', new Blob(['// custom']), 'custom.js');
@@ -232,6 +245,50 @@ test.describe('Sessions', () => {
     const list = JSON.parse((await mock.call('/auth/users', { cookie: oscar })).text);
     expect(list.users.map(u => u.role)).toEqual(['viewer', 'admin', 'viewer']);
     expect(JSON.stringify(list)).not.toMatch(/hash|salt|password/);
+  });
+
+  test('turning sign-in off: admin only, own password, then no users and the open device', async ({ mock }) => {
+    const { admin, oper, view } = await withUsers(mock);
+    const disable = (cookie, password, opts = {}) => mock.call('/auth/users', { method: 'POST', cookie, form: { op: 'disable', password }, ...opts });
+    // Not signed in, or not an admin: refused by the route before any password check
+    expect((await disable(null, ADMIN[1])).status).toBe(401);
+    expect((await disable(oper, OPER[1])).status).toBe(403);
+    expect((await disable(view, VIEW[1])).status).toBe(403);
+    // Cross-site: refused even for the admin with the right password
+    expect((await disable(admin, ADMIN[1], { csrf: false })).status).toBe(403);
+    // Wrong or missing password
+    let r = await disable(admin, 'wrong-password');
+    expect(r.status).toBe(403);
+    expect(r.text).toContain('password is incorrect');
+    expect((await disable(admin, '')).status).toBe(403);
+    expect((await mock.state()).users).toHaveLength(3);
+    expect((await mock.state()).otaRunning).toBe(false);
+    // Right password: every account gone, sessions over, cookie cleared
+    r = await disable(admin, ADMIN[1]);
+    expect(r.status).toBe(200);
+    expect(r.headers.get('set-cookie')).toMatch(/^oisess=;.*Max-Age=0/);
+    const st = await mock.state();
+    expect(st.users).toEqual([]);
+    expect(st.sessions).toBe(0);
+    expect(st.otaRunning).toBe(true);
+    expect(JSON.parse((await mock.call('/auth/state')).text)).toMatchObject({ enabled: false, user: null, role: 'admin' });
+    // Behaves as before sign-in existed: no credentials needed, CORS open
+    r = await mock.call('/cmd?cmd=save', { csrf: false });
+    expect(r.status).toBe(200);
+    expect(r.headers.get('access-control-allow-origin')).toBe('*');
+    expect((await mock.signIn(...ADMIN)).status).toBe(400); // sign-in is off
+    // Nothing left to turn off; and the next account must be an admin again
+    expect((await mock.call('/auth/users', { method: 'POST', form: { op: 'disable', password: ADMIN[1] } })).status).toBe(400);
+    expect((await mock.call('/auth/users', { method: 'POST', form: { op: 'add', user: 'vera', password: VIEW[1], role: 'viewer' } })).status).toBe(400);
+  });
+
+  test('turning sign-in off counts wrong passwords like sign-in', async ({ mock }) => {
+    const { admin } = await withUsers(mock);
+    for (let i = 0; i < 6; i++) expect((await mock.call('/auth/users', { method: 'POST', cookie: admin, form: { op: 'disable', password: 'nope-nope-' + i } })).status).toBe(403);
+    const r = await mock.call('/auth/users', { method: 'POST', cookie: admin, form: { op: 'disable', password: ADMIN[1] } });
+    expect(r.status).toBe(429);
+    expect(Number(r.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect((await mock.state()).users).toHaveLength(3);
   });
 
   test('changing your own password needs the current one and keeps this session', async ({ mock }) => {

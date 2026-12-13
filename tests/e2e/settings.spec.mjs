@@ -7,6 +7,34 @@ async function gotoSubTab(page, label) {
 const gotoWebSubTab = (page) => gotoSubTab(page, 'Web Interface');
 
 test.describe('Settings tab', () => {
+  test('maintenance console is hidden in default builds and off in opt-in builds', async ({ page, mock }) => {
+    await openApp(page, mock); await gotoTab(page, 'Settings');
+    await expect(page.getByText('applies after the next reboot').first()).toBeVisible(); // settings loaded
+    const box = page.locator('#serial-console-box');
+    const toggle = box.getByRole('checkbox');
+    await expect(box).toHaveCount(0);
+    const denied = await fetch(mock.url + '/settings?serial_console=1', { method: 'POST' });
+    expect(denied.status).toBe(409);
+    await fetch(mock.url + '/__test/serial-build?enabled=1');
+    await page.reload(); await gotoTab(page, 'Settings');
+    await expect(toggle).toBeEnabled(); await expect(toggle).not.toBeChecked();
+    await expect(box).toContainText('bypasses users and roles');
+    await box.locator('label.toggle-row').click();
+    await expect.poll(async () => (await mock.state()).settings.serial_console).toBe(true);
+    await page.reload(); await gotoTab(page, 'Settings'); await expect(toggle).toBeChecked();
+    await box.locator('label.toggle-row').click();
+    await expect.poll(async () => (await mock.state()).settings.serial_console).toBe(false);
+  });
+
+  test('a rejected console setting does not appear enabled', async ({ page, mock }) => {
+    await fetch(mock.url + '/__test/serial-build?enabled=1');
+    await openApp(page, mock); await gotoTab(page, 'Settings');
+    await page.route('**/settings?serial_console=*', route => route.fulfill({ status: 409, contentType: 'application/json', body: '{"error":"UART conflict"}' }));
+    const box = page.locator('#serial-console-box');
+    await box.locator('label.toggle-row').click();
+    await expect(box.getByRole('checkbox')).not.toBeChecked();
+    await expect(box.getByRole('alert')).toContainText('UART conflict');
+  });
   test('UART pins: board preset fills them and they persist on save', async ({ page, mock }) => {
     await openApp(page, mock);
     await gotoTab(page, 'Settings');
@@ -21,6 +49,29 @@ test.describe('Settings tab', () => {
     await page.locator('#iface-save').click();
     await expect.poll(async () => (await mock.state()).settings.uart_tx_pin).toBe(17);
     expect((await mock.state()).settings.uart_rx_pin).toBe(1);
+  });
+
+  test('SD card probing is off by default; turning it on is saved for the next boot', async ({ page, mock }) => {
+    expect((await mock.state()).settings).toMatchObject({ sd_available: true, sd_enabled: false, sd_card: false });
+    await openApp(page, mock);
+    await gotoTab(page, 'Settings');
+    const box = page.locator('#sd-card-box');
+    const toggle = box.getByRole('checkbox', { name: 'Probe for an SD card at boot' });
+    await expect(toggle).not.toBeChecked();
+    await expect(page.locator('#sd-card-help')).toContainText('Off by default');
+    await expect(page.locator('#sd-card-help')).toContainText('Not probed at this boot.');
+    await box.locator('label.toggle-row').click();
+    await expect(toggle).toBeChecked();
+    await expect.poll(async () => (await mock.state()).settings.sd_enabled).toBe(true);
+    // After a reboot with a card fitted, the saved setting wins and the card is found
+    await fetch(mock.url + '/__test/sd-boot?card=1');
+    await page.reload();
+    await gotoTab(page, 'Settings');
+    await expect(toggle).toBeChecked();
+    await expect(page.locator('#sd-card-help')).toContainText('Card detected.');
+    // And back off
+    await box.locator('label.toggle-row').click();
+    await expect.poll(async () => (await mock.state()).settings.sd_enabled).toBe(false);
   });
 
   test('sub-tabs split device and web-interface cards', async ({ page, mock }) => {
@@ -128,22 +179,20 @@ test.describe('Settings tab', () => {
     await expect.poll(async () => (await mock.state()).settings.ap_fallback).toBe(true);
   });
 
-  test('dashboard hero metrics are configurable (up to 5)', async ({ page, mock }) => {
+  test('the Status tile sets its own figures; Settings no longer has a Dashboard picker', async ({ page, mock }) => {
+    // A choice saved with the old Settings picker is still the Status tile's
+    // default when its own Figures field is empty
+    await fetch(mock.url + '/__test/put-file?name=uiprefs.json', { method: 'POST', body: JSON.stringify({ dashMetrics: ['udc', 'speed', 'opmode'] }) });
     await openApp(page, mock);
-    // Defaults show battery voltage + inverter temp
-    await expect(page.locator('.metric-label', { hasText: 'Battery voltage' })).toBeVisible();
-    await gotoTab(page, 'Settings');
-    await gotoWebSubTab(page);
-    const selects = page.locator('select[title^="Dashboard value"]');
-    await expect(selects).toHaveCount(5);
-    await selects.nth(2).selectOption('speed');
-    await selects.nth(3).selectOption('opmode');
-    await gotoTab(page, 'Dashboard');
-    await expect(page.locator('.metric-label', { hasText: 'Motor speed' })).toBeVisible();
+    await expect(page.locator('.metric-label', { hasText: 'Motor speed' })).toBeVisible({ timeout: 10000 });
     await expect(page.locator('.metric-label', { hasText: /^opmode$/ })).toBeVisible();
     // Enum metric shows its resolved label, not the raw number
     const opmodeMetric = page.locator('.metric', { hasText: 'opmode' });
     await expect(opmodeMetric.locator('.metric-value')).toContainText('Off');
+    await gotoTab(page, 'Settings');
+    await gotoWebSubTab(page);
+    await expect(page.locator('select[title^="Dashboard value"]')).toHaveCount(0);
+    await expect(page.locator('#settings h3', { hasText: /^Dashboard$/ })).toHaveCount(0);
   });
 
   test('theme and accent persist to the device (uiprefs.json)', async ({ page, mock }) => {
@@ -153,11 +202,9 @@ test.describe('Settings tab', () => {
     // Pick a preset accent swatch and switch to dark theme
     await page.locator('.accent-swatches .swatch').nth(1).click();
     await page.locator('select.styled').first().selectOption('dark');
-    // Dashboard metric choices ride along in the same device file
-    await page.locator('select[title^="Dashboard value"]').nth(2).selectOption('speed');
     // Debounced write lands on the ESP
     await expect.poll(async () => (await mock.state()).files, { timeout: 5000 }).toContain('uiprefs.json');
-    await expect.poll(async () => (await fetch(mock.url + '/uiprefs.json').then(r => r.json())).dashMetrics).toContain('speed');
+    await expect.poll(async () => (await fetch(mock.url + '/uiprefs.json').then(r => r.json())).theme).toBe('dark');
     const prefs = await fetch(mock.url + '/uiprefs.json').then(r => r.json());
     expect(prefs.theme).toBe('dark');
     expect(prefs.accentColor).toMatch(/^#[0-9a-fA-F]{6}$/);

@@ -37,7 +37,6 @@
 #include <WiFi.h>
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
-#include <HTTPClient.h>
 #include <WebServer.h>
 #include <Preferences.h>
 #include <SPIFFS.h>
@@ -55,14 +54,17 @@
 #include "driver/uart.h"
 #include "src/can_driver.h"
 #include "src/can_protocol.h"
+#include "src/can_transfer_sink.h"
 #include "src/web_logic.h"
 #include "src/web_auth.h"
 #include "esp_timer.h"
 #include <functional>
 #include <vector>
+#include <utility>
 
 using weblogic::jsonEscape;
 using weblogic::findArrayEnd;
+#include "src/mqtt_publisher.h"
 
 #ifndef DBG_OUTPUT_PORT
 #define DBG_OUTPUT_PORT Serial2
@@ -76,15 +78,22 @@ using weblogic::findArrayEnd;
 #else
 #define SD_AVAILABLE 0
 #endif
-// Factory default for the runtime "sd_enabled" setting (boards without an
-// SD slot can be built with -D SD_DEFAULT_ENABLED=0; users can toggle it)
+// Factory default for the runtime "sd_enabled" setting: off, so boards with
+// no SD slot (most) don't probe the SDIO pins at boot. SD users switch it on
+// in Settings (a saved setting always wins); builds may pass -D SD_DEFAULT_ENABLED=1
 #ifndef SD_DEFAULT_ENABLED
-#define SD_DEFAULT_ENABLED 1
+#define SD_DEFAULT_ENABLED 0
 #endif
 
+#ifndef INVERTER_PORT
 #define INVERTER_PORT UART_NUM_0
+#endif
+#ifndef INVERTER_RX
 #define INVERTER_RX 1 //3 - Swapped for Wemos board onto Zombie and other OI boards
+#endif
+#ifndef INVERTER_TX
 #define INVERTER_TX 3 //1 - Swapped for Wemos board onto Zombie and other OI boards
+#endif
 #define UART_TIMEOUT (100 / portTICK_PERIOD_MS)
 // Silence that ends a reply once bytes have started arriving. uart_read_bytes
 // waits the full timeout unless the buffer fills, so using UART_TIMEOUT here
@@ -120,6 +129,8 @@ int uartRxPin = INVERTER_RX; // configurable UART pins (the swap toggle flips th
 int uartTxPin = INVERTER_TX;
 bool apFallback = false; // true = AP broadcasts only while the station link is down
 bool canMode = false; // true = CAN bus mode, false = UART mode
+bool serialConsoleEnabled = false; // old settings and fresh devices default off
+static bool serialConsoleSetEnabled(bool enabled);
 int canNodeId = CAN_NODE_ID_MIN;
 int canSpeed = 2; // 0=125k, 1=250k, 2=500k
 int canRxPin = CAN_RX_PIN;
@@ -296,38 +307,38 @@ static bool canDownloadParamCache() {
   if (!canMode || !canDriverIsRunning()) return false;
   DBG_OUTPUT_PORT.println("CAN: downloading parameter database...");
 
-  // Allocate buffer for JSON string (ZombieVerter-class param databases run >32KB)
-  const uint32_t bufSize = 49152;
-  uint8_t* buf = (uint8_t*)malloc(bufSize);
-  if (!buf) return false;
+  // Collect directly into the candidate's final String storage. A fixed 48 KiB
+  // scratch buffer plus a cache String and response copy exhausted/fragmented
+  // the classic ESP32 heap after the first successful download.
+  const uint32_t maxBytes = 49151;
+  if (!canParamCacheLoaded) canParamJson = String(); // release invalid cache capacity
 
   // A single lost segment truncates the transfer, so retry the whole download
   // and only cache transfers that finished with the device's last-segment flag.
   // (A retry after a truncated attempt may resume mid-transfer on the device
   // side — the sanity check below rejects that and the next attempt is fresh.)
   for (int attempt = 1; attempt <= 3; attempt++) {
-    memset(buf, 0, bufSize);
+    String candidate;
+    CanTextSink<String> collector(candidate, maxBytes);
     bool complete = false;
-    uint32_t bytesRead = canSdoReadSegmented(canNodeId, CAN_INDEX_JSON, buf, bufSize - 1, 100, &complete);
+    uint32_t bytesRead = canSdoReadSegmentedTo(canNodeId, CAN_INDEX_JSON, collector.sink(), maxBytes, 100, &complete);
 
     // Sanity check: a real param database is a non-trivial JSON object
     uint32_t end = bytesRead;
-    while (end > 0 && (buf[end - 1] == 0 || isspace(buf[end - 1]))) end--;
-    bool looksValid = end > 64 && buf[0] == '{' && buf[end - 1] == '}';
+    while (end > 0 && (candidate[end - 1] == 0 || isspace((unsigned char)candidate[end - 1]))) end--;
+    bool looksValid = end > 64 && candidate[0] == '{' && candidate[end - 1] == '}';
 
     if (bytesRead > 0 && complete && looksValid) {
-      buf[bytesRead] = 0;
-      canParamJson = String((char*)buf);
+      candidate.remove(end);
+      canParamJson = std::move(candidate);
       canParamCacheLoaded = true;
       DBG_OUTPUT_PORT.printf("CAN: downloaded %u bytes of parameter data (attempt %d)\n", bytesRead, attempt);
-      free(buf);
       return true;
     }
     DBG_OUTPUT_PORT.printf("CAN: parameter download incomplete (%u bytes, attempt %d)\n", bytesRead, attempt);
     delay(50);
   }
 
-  free(buf);
   DBG_OUTPUT_PORT.println("CAN: parameter download failed");
   return false;
 }
@@ -614,8 +625,24 @@ bool haveRTC = false;
 volatile bool haveSDCard = false; // also set late by the sdinit task
 bool sdEnabled = SD_DEFAULT_ENABLED; // runtime setting, applied at boot
 volatile bool sdInitDone = false;
+volatile bool sdInitRunning = false;
+static bool startSdMount() {
+#if SD_AVAILABLE
+  if (haveSDCard || sdInitRunning) return true;
+  sdInitDone = false; sdInitRunning = true;
+  if (xTaskCreate([](void*) {
+    haveSDCard = SD_MMC.begin("/sdcard", true, false, 40000, 5U);
+    sdInitDone = true; sdInitRunning = false; vTaskDelete(NULL);
+  }, "sdinit", 4096, NULL, 1, NULL) == pdPASS) return true;
+  sdInitDone = true; sdInitRunning = false;
+#endif
+  return false;
+}
+static bool consoleSdLoggerActive();
 bool fastLoggingEnabled = true;
 bool fastLoggingActive = false;
+bool binaryLoggingFault = false;
+void binaryLoggingStop(bool forceLocalStop = false);
 uint8_t SDIObuffer[SDIO_BUFFER_SIZE];
 uint16_t indexSDIObuffer = 0;
 uint16_t blockCountSD = 0;
@@ -747,7 +774,8 @@ String getContentType(String filename){
   else if(filename.endsWith(".js")) return "application/javascript";
   else if(filename.endsWith(".png")) return "image/png";
   else if(filename.endsWith(".gif")) return "image/gif";
-  else if(filename.endsWith(".jpg")) return "image/jpeg";
+  else if(filename.endsWith(".jpg") || filename.endsWith(".jpeg")) return "image/jpeg";
+  else if(filename.endsWith(".webp")) return "image/webp";
   else if(filename.endsWith(".ico")) return "image/x-icon";
   else if(filename.endsWith(".svg")) return "image/svg+xml";
   else if(filename.endsWith(".woff2")) return "font/woff2";
@@ -771,7 +799,8 @@ bool handleFileRead(String path, bool allowSd = true){
   // Decide cacheability from the requested path (before the .gz fallback):
   // long-cache images/fonts, always revalidate code so UI updates take effect
   bool longCache = path.endsWith(".png") || path.endsWith(".gif") ||
-                   path.endsWith(".jpg") || path.endsWith(".ico") ||
+                   path.endsWith(".jpg") || path.endsWith(".jpeg") ||
+                   path.endsWith(".webp") || path.endsWith(".ico") ||
                    path.endsWith(".woff2") || path.endsWith(".svg");
   String pathWithGz = path + ".gz";
   if(SPIFFS.exists(pathWithGz) || SPIFFS.exists(path)){
@@ -882,6 +911,7 @@ static void cfgResetAll()
   Preferences prefs;
   if (prefs.begin("oicfg", false)) { prefs.clear(); prefs.end(); }
   for (const weblogic::CfgMirrorFile& m : weblogic::CFG_MIRRORED) SPIFFS.remove(m.path);
+  mqttPublisher.reset(); // its password lives in NVS of its own
 }
 
 void handleFileUpload(){
@@ -1013,44 +1043,80 @@ void handleEspUpdateUpload(){
   }
 }
 
+// One GET over an open-ended client (plain or TLS). HTTP/1.0, so the body is
+// never chunked and can be read straight off the socket. Returns the status
+// (-1: no usable reply); a redirect's target goes to location, a 200's body
+// through espOtaFeed. Replaces HTTPClient, whose cookie, auth and date
+// handling (~13 KB) this one request never needed
+template <class Net>
+static int espOtaGet(Net& net, const weblogic::HttpUrl& u, String& location){
+  net.setTimeout(20); // seconds, for the connect and each read
+  if(!net.connect(u.host.c_str(), u.port)){ espOtaErr = "Could not connect to " + u.host; return -1; }
+  net.print("GET " + u.path + " HTTP/1.0\r\nHost: " + weblogic::httpHostHeader(u) +
+            "\r\nUser-Agent: OpenInverter-ESP32\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+  int code = weblogic::httpStatusCode(net.readStringUntil('\n'));
+  int32_t total = -1;
+  bool headersEnded = false;
+  for(int i = 0; code >= 0 && i < 64; i++){
+    String line = net.readStringUntil('\n');
+    if(line.length() == 0 || line == "\r"){ headersEnded = true; break; }
+    String v;
+    if(weblogic::httpHeader(line, "Location", v)) location = v;
+    else if(weblogic::httpHeader(line, "Content-Length", v)) total = weblogic::httpContentLength(v);
+  }
+  if(code < 0 || !headersEnded){ espOtaErr = "Bad HTTP reply from " + u.host; net.stop(); return -1; }
+  if(code != 200){ net.stop(); return code; }
+
+  uint8_t buf[1024];
+  uint32_t got = 0;
+  uint32_t idleMs = 0; // a live-but-silent peer must not stall the task forever
+  while(espOtaPhase < 3){
+    int avail = net.available();
+    if(avail > 0){
+      int n = net.read(buf, avail > (int)sizeof(buf) ? (int)sizeof(buf) : avail);
+      if(n > 0){
+        espOtaFeed(buf, n); got += n; idleMs = 0;
+        if(total > 0) espOtaDlPct = (int)((uint64_t)got * 100 / (uint32_t)total);
+        continue;
+      }
+    }
+    if(!net.connected()) break; // closed and drained
+    delay(1);
+    if(++idleMs > 30000){ espOtaErr = "Download stalled (no data for 30s)"; break; }
+  }
+  net.stop();
+  return code;
+}
+
 // Download a combined OTA image from a URL and flash it server-side. The ESP
 // fetches it directly (the browser can't — GitHub release downloads have no CORS
-// headers), following redirects, and streams the body through the same parser.
-// Runs as a background task so the web server stays responsive and the UI can
-// poll /espupdate-status for progress.
+// headers), following redirects (GitHub sends release downloads on to its CDN),
+// and streams the body through the same parser. Runs as a background task so
+// the web server stays responsive and the UI can poll /espupdate-status.
 static void espOtaDownloadTask(void* param){
   (void)param;
   espOtaReset();
   espOtaDlPct = 0; espOtaDlState = 1;
 
-  WiFiClientSecure client;
-  client.setInsecure();            // skip cert validation; the image is validated on flash
-  HTTPClient http;
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.setTimeout(20000);
-  if(!http.begin(client, espOtaDlUrl)){
-    espOtaErr = "Could not start download"; espOtaDlState = 3; vTaskDelete(NULL); return;
-  }
-  int code = http.GET();
-  if(code != HTTP_CODE_OK){
-    http.end(); espOtaErr = String("Download HTTP ") + code; espOtaDlState = 3; vTaskDelete(NULL); return;
-  }
-  int total = http.getSize();
-  WiFiClient* stream = http.getStreamPtr();
-  uint8_t buf[1024];
-  uint32_t got = 0;
-  uint32_t idleMs = 0; // a live-but-silent peer must not stall the task forever
-  while(http.connected() && espOtaPhase < 3){
-    size_t avail = stream->available();
-    if(avail){
-      int n = stream->readBytes(buf, avail > sizeof(buf) ? sizeof(buf) : avail);
-      if(n > 0){ espOtaFeed(buf, n); got += n; if(total > 0) espOtaDlPct = (int)((uint64_t)got * 100 / (uint32_t)total); idleMs = 0; }
+  String url = espOtaDlUrl;
+  int code = -1;
+  for(int hop = 0; hop < 6; hop++){
+    weblogic::HttpUrl u;
+    if(!weblogic::parseHttpUrl(url, u)){ espOtaErr = "Unsupported download URL"; break; }
+    String location;
+    if(u.https){
+      WiFiClientSecure net;
+      net.setInsecure();           // skip cert validation; the image is validated on flash
+      code = espOtaGet(net, u, location);
     } else {
-      delay(1);
-      if(++idleMs > 30000){ espOtaErr = "Download stalled (no data for 30s)"; break; }
+      WiFiClient net;
+      code = espOtaGet(net, u, location);
     }
+    if(!weblogic::httpIsRedirect(code)) break;
+    if(!weblogic::resolveRedirect(u, location, url)){ espOtaErr = "Bad redirect from " + u.host; break; }
   }
-  http.end();
+  if(espOtaErr.length() == 0 && code != 200)
+    espOtaErr = weblogic::httpIsRedirect(code) ? String("Too many redirects") : String("Download HTTP ") + code;
   espOtaDone = true;
   espOtaOk = (espOtaPhase == 3);
   if(espOtaOk){
@@ -1145,6 +1211,7 @@ void handleRTCSet() {
  }
 }
 void handleSdCardDeleteAll() {
+    if (consoleSdLoggerActive()) { server.send(409, "text/json", "{\"error\":\"Stop logger first\"}"); return; }
     if (haveSDCard) {
       // Never unlink the log file while it's open for writing — FatFs allows
       // it and subsequent writes then corrupt the allocation table
@@ -1212,15 +1279,22 @@ void handleFileList() {
     return;
   }
 
+  // The full path, not file.name(): that is only the base name in
+  // arduino-esp32 2.x, so a file in a folder (fonts/OFL.txt) was listed as
+  // OFL.txt and a delete or download of it missed. Without the leading '/',
+  // so files at the root keep the names the UI already uses. Sizes too
   File file = root.openNextFile();
   while(file){
     if (output != "[") output += ',';
-    bool isDir = false;
+    String name = String(file.path());
+    if (name.startsWith("/")) name = name.substring(1);
     output += "{\"type\":\"";
     output += file.isDirectory()?"dir":"file";
     output += "\",\"name\":\"";
-    output += String(file.name());
-    output += "\"}";
+    output += name;
+    output += "\",\"size\":";
+    output += String((unsigned long)file.size());
+    output += "}";
     file = root.openNextFile();
   }
   
@@ -1240,14 +1314,18 @@ void handleFileList() {
 //   Inverter.readStringUntil('\n'); //consume echo  
 // }
 
-void uart_readUntill(char val)
+// Reads up to and including val; returns what came before it ("" on timeout)
+String uart_readUntill(char val)
 {
+  String line;
   int retVal;
   do
   {
     retVal = uart_read_bytes(INVERTER_PORT, uartMessBuff, 1, UART_TIMEOUT);
+    if (retVal > 0 && uartMessBuff[0] != val && line.length() < 160) line += uartMessBuff[0];
   }
   while((retVal>0) && (uartMessBuff[0] != val));
+  return line;
 }
 
 // Read one chunk of a reply: wait up to firstByteTimeout for it to start,
@@ -1306,6 +1384,14 @@ bool uart_readStartsWith(const char *val)
 
 static void initUART(bool reinit = false)
 {
+#ifdef OI_USB_UART0_CONSOLE
+  // Older Wemos settings often select GPIO1/3. Even UART1 would steal
+  // those physical USB-console pins if we applied that saved assignment.
+  if (uartRxPin == 1 || uartRxPin == 3 || uartTxPin == 1 || uartTxPin == 3) {
+    uartRxPin = INVERTER_RX;
+    uartTxPin = INVERTER_TX;
+  }
+#endif
   // uart_set_pin(port, tx_io, rx_io, ...) — the configured pins are used
   // directly (a board preset in the UI fills them; Wemos = TX3/RX1)
   if (reinit) {
@@ -1330,7 +1416,9 @@ static void initUART(bool reinit = false)
   delay(100);
 }
 
-static void sendCommand(String cmd)
+// Returns whether the inverter echoed cmd back, i.e. it is listening at this
+// baud, even when the command itself then prints nothing
+static bool sendCommand(String cmd)
 {
   DBG_OUTPUT_PORT.println("Sending '" + cmd + "' to inverter");
   //Inverter.print("\n");
@@ -1343,8 +1431,20 @@ static void sendCommand(String cmd)
   uart_write_bytes(INVERTER_PORT, cmd.c_str(), cmd.length());
   //Inverter.print("\n");
   uart_write_bytes(INVERTER_PORT, "\n", 1);
-  //Inverter.readStringUntil('\n'); //consume echo  
-  uart_readUntill('\n');
+  //Inverter.readStringUntil('\n'); //consume echo
+  // The inverter's echo of the leading newline can land after the flush
+  // above, as can the tail of a slow earlier reply: skip up to two such
+  // lines to reach the command's echo.
+  // libopeninv's terminal doesn't rewind its echo index after a bare "\n",
+  // so the echo usually lacks the command's first character ("an print")
+  String tail = cmd.length() > 1 ? cmd.substring(1) : cmd;
+  for (int i = 0; i < 3; i++) {
+    uartMessBuff[0] = 0;
+    String line = uart_readUntill('\n');
+    if (tail.length() > 0 && line.indexOf(tail) >= 0) return true;
+    if (line.length() == 0 && uartMessBuff[0] != '\n') return false; // timed out: nothing listening at this baud
+  }
+  return false;
 }
 
 // CAN command handler — routes OpenInverter commands over CAN bus
@@ -1451,22 +1551,35 @@ static void handleCommand() {
   }
 
   InverterUartPort port;
-  sendCommand(cmd);
+  bool echoed = sendCommand(cmd);
   // Full timeout only while waiting for a reply (or repetition) to start;
   // once it's flowing, a short silence means it's done
-  output = weblogic::readReply(port, repeat, UART_TIMEOUT, UART_IDLE_TIMEOUT);
+  // save prints "CANMAP stored", then writes flash before "Parameters
+  // stored": a short idle would leave that line for the next command
+  output = weblogic::readReply(port, repeat, UART_TIMEOUT, cmd == "save" ? UART_TIMEOUT : UART_IDLE_TIMEOUT);
 
-  if (fastUart && output.length() == 0)
+  if (output.length() == 0 && !echoed)
   {
-    // Empty reply at fast baud: the inverter likely rebooted back to
-    // 115200 underneath us (the stale-desync case that used to require an
-    // ESP reboot). Drop to base baud, resync and retry the command once.
-    uart_set_baudrate(INVERTER_PORT, 115200);
-    fastUart = false;
+    // No echo and no reply: we're at the wrong baud. At fast baud the
+    // inverter likely rebooted back to 115200 underneath us (the
+    // stale-desync case that used to require an ESP reboot); at base baud
+    // it may still be fast after we dropped (which used to need an INVERTER
+    // reboot). Try the other rate once; if that hears nothing either, settle
+    // on 115200, where a rebooted inverter starts.
+    // An echoed command that prints nothing (can print with no mappings)
+    // is a real empty reply and keeps the baud.
+    bool wasFast = fastUart;
+    uart_set_baudrate(INVERTER_PORT, wasFast ? 115200 : 921600);
+    fastUart = !wasFast;
     fastUartAvailable = false; // re-armed below only once slow comms answer
     uartResync();
-    sendCommand(cmd);
+    echoed = sendCommand(cmd);
     output = weblogic::readReply(port, repeat, UART_TIMEOUT, UART_IDLE_TIMEOUT);
+    if (fastUart && output.length() == 0 && !echoed)
+    {
+      uart_set_baudrate(INVERTER_PORT, 115200);
+      fastUart = false;
+    }
   }
 
   // Proof of life at slow baud re-arms fast negotiation (bounded by the
@@ -1486,34 +1599,16 @@ static void handleCommand() {
 
 // SDO read with abort detection and index verification (for walking mapping/error tables)
 static bool canSdoReadEntry(uint16_t index, uint8_t subIndex, int32_t* value) {
-  twai_message_t resp;
-  while (canDriverReceive(&resp)) {} // drain stale frames
-
-  if (!canSdoRead(canNodeId, index, subIndex)) return false;
-  if (!canReceiveForNode(canNodeId, &resp, 50)) return false;
-  if (resp.data[0] == SDO_ABORT) return false;
-
-  uint16_t rIndex;
-  uint8_t rSubIndex;
-  if (!canSdoParseResponse(&resp, NULL, &rIndex, &rSubIndex, value)) return false;
-  return rIndex == index && rSubIndex == subIndex;
+  CanSdoResult result = canSdoReadChecked(canNodeId, index, subIndex, 50);
+  if (result.ok && value) *value = result.value;
+  return result.ok;
 }
 
 // SDO write that waits for and verifies the confirmation
 // Returns 0 on success, the SDO abort code on rejection, -1 on comm failure
 static int32_t canSdoWriteChecked(uint16_t index, uint8_t subIndex, int32_t value) {
-  twai_message_t resp;
-  while (canDriverReceive(&resp)) {} // drain stale frames
-
-  if (!canSdoWrite(canNodeId, index, subIndex, value)) return -1;
-  if (!canReceiveForNode(canNodeId, &resp, 200)) return -1;
-  if (resp.data[0] == SDO_WRITE_RESPONSE) return 0;
-  if (resp.data[0] == SDO_ABORT) {
-    int32_t code;
-    memcpy(&code, &resp.data[4], 4);
-    return code ? code : -1;
-  }
-  return -1;
+  CanSdoResult result = canSdoWriteConfirmed(canNodeId, index, subIndex, value);
+  return result.ok ? 0 : result.abortCode ? (int32_t)result.abortCode : -1;
 }
 
 // Translate an error/enum value to its name using a unit string like "0=None, 1=UdcLow"
@@ -1685,7 +1780,7 @@ static String canExecuteCommand(const String& cmdStr, int repeat) {
       bool first = true;
       for (int dir = 0; dir < 2; dir++) {
         uint16_t index = dir ? CAN_INDEX_MAP_RD_RX : CAN_INDEX_MAP_RD;
-        while (true) {
+        while (index < (dir ? 0x3200 : 0x3180)) {
           int32_t cobid;
           if (!canSdoReadEntry(index, 0, &cobid)) break; // no more messages
           int sub = 1;
@@ -1983,26 +2078,21 @@ static void canFwUpdateTask(void* arg)
   vTaskDelete(NULL);
 }
 
-static void handleCanFwUpdate()
+// Shared entry point for HTTP and the physical serial console.
+static bool startCanFwUpdate(const String& path, String& error)
 {
-  if (!canMode) { server.send(400, "text/plain", "CAN mode required"); return; }
-  if (!server.hasArg("file")) { server.send(500, "text/plain", "BAD ARGS"); return; }
-
-  if (canFwState == CANFW_WAITBOOT || canFwState == CANFW_FLASHING) {
-    server.send(409, "text/json", "{\"message\":\"Update already in progress\"}");
-    return;
-  }
-
-  File file = SPIFFS.open(server.arg("file"), "r");
-  if (!file) { server.send(500, "text/json", "{\"message\":\"Failed to open file\"}"); return; }
+  if (!canMode || !canDriverIsRunning()) { error = "CAN mode required"; return false; }
+  if (canFwBusy()) { error = "Update already in progress"; return false; }
+  File file = SPIFFS.open(path, "r");
+  if (!file) { error = "Failed to open file"; return false; }
   size_t fileSize = file.size();
   file.close();
-  if (fileSize == 0) { server.send(500, "text/json", "{\"message\":\"Firmware file is empty\"}"); return; }
+  if (fileSize == 0) { error = "Firmware file is empty"; return false; }
 
   // The CAN bootloader protocol caps the page count at one byte
-  if (fileSize > 255 * 1024) { server.send(500, "text/json", "{\"message\":\"Firmware too large (max 255KB)\"}"); return; }
+  if (fileSize > 255 * 1024) { error = "Firmware too large (max 255KB)"; return false; }
 
-  canFwPath = server.arg("file");
+  canFwPath = path;
   canFwMsg = "";
   canFwState = CANFW_WAITBOOT;
   canFwPage = 0;
@@ -2013,7 +2103,19 @@ static void handleCanFwUpdate()
   if (xTaskCreate(canFwUpdateTask, "canfw", 8192, NULL, 2, NULL) != pdPASS) {
     canFwState = CANFW_ERROR;
     canFwMsg = "Could not start update task (out of memory?)";
-    server.send(500, "text/json", "{\"message\":\"Could not start update task\"}");
+    error = "Could not start update task";
+    return false;
+  }
+  return true;
+}
+
+static void handleCanFwUpdate()
+{
+  if (!canMode) { server.send(400, "text/plain", "CAN mode required"); return; }
+  if (!server.hasArg("file")) { server.send(500, "text/plain", "BAD ARGS"); return; }
+  String error;
+  if (!startCanFwUpdate(server.arg("file"), error)) {
+    server.send(canFwBusy() ? 409 : 500, "text/json", "{\"message\":\"" + jsonEscape(error) + "\"}");
     return;
   }
 
@@ -2287,7 +2389,7 @@ static void saveSettings(const String& canNodesJson)
 {
   File f = SPIFFS.open("/settings.json", "w");
   if (f) {
-    f.printf("{\"dev_name\":\"%s\",\"txrx_swapped\":%s,\"uart_rx_pin\":%d,\"uart_tx_pin\":%d,\"ap_fallback\":%s,\"sd_enabled\":%s,\"can_mode\":%s,\"can_node_id\":%d,\"can_speed\":%d,\"can_rx_pin\":%d,\"can_tx_pin\":%d,\"can_pwr_pin\":%d,\"can_pwr_inv\":%s,\"can_en_pin\":%d,\"can_en_inv\":%s,\"can_nodes\":%s}",
+    f.printf("{\"dev_name\":\"%s\",\"txrx_swapped\":%s,\"uart_rx_pin\":%d,\"uart_tx_pin\":%d,\"ap_fallback\":%s,\"sd_enabled\":%s,\"can_mode\":%s,\"can_node_id\":%d,\"can_speed\":%d,\"can_rx_pin\":%d,\"can_tx_pin\":%d,\"can_pwr_pin\":%d,\"can_pwr_inv\":%s,\"can_en_pin\":%d,\"can_en_inv\":%s,\"can_nodes\":%s,\"serial_console\":%s%s}",
              jsonEscape(deviceName).c_str(),
              txrxSwapped ? "true" : "false",
              uartRxPin, uartTxPin,
@@ -2297,7 +2399,8 @@ static void saveSettings(const String& canNodesJson)
              canNodeId, canSpeed, canRxPin, canTxPin,
              canPwrPin, canPwrInv ? "true" : "false",
              canEnPin, canEnInv ? "true" : "false",
-             canNodesJson.c_str());
+             canNodesJson.c_str(), serialConsoleEnabled ? "true" : "false",
+             mqttPublisher.settingsFields().c_str());
     f.close();
     cfgMirrorSave("/settings.json");
   }
@@ -2327,6 +2430,8 @@ static void loadSettings()
       }
 
       apFallback = json.indexOf("\"ap_fallback\":true") >= 0;
+      serialConsoleEnabled = json.indexOf("\"serial_console\":true") >= 0;
+      mqttPublisher.loadSettings(json);
       // Absent in older files → keep the build's default
       if (json.indexOf("\"sd_enabled\":false") >= 0) sdEnabled = false;
       else if (json.indexOf("\"sd_enabled\":true") >= 0) sdEnabled = true;
@@ -2430,6 +2535,18 @@ static void handleSettings()
     server.send(200, "text/json", "{\"result\":\"ok\",\"rebooting\":true}");
     delay(250);
     ESP.restart();
+  } else if (server.hasArg("serial_console")) {
+    if (server.arg("serial_console") != "0" && server.arg("serial_console") != "1") {
+      server.send(400, "application/json", "{\"error\":\"serial_console must be 0 or 1\"}"); return;
+    }
+    bool enable = server.arg("serial_console") == "1";
+    // Turning access off always succeeds; only enabling waits for a CAN update.
+    if (enable && canFwBusy()) { server.send(409, "application/json", "{\"error\":\"Wait for CAN update before changing console access\"}"); return; }
+    if (!serialConsoleSetEnabled(enable)) {
+      server.send(409, "application/json", "{\"error\":\"Console unavailable in this build, or its port conflicts with the inverter UART\"}"); return;
+    }
+    saveSettings();
+    server.send(200, "application/json", "{\"result\":\"ok\"}");
   } else if (server.hasArg("sd_enabled")) {
     sdEnabled = (server.arg("sd_enabled") == "1");
     saveSettings();
@@ -2500,6 +2617,14 @@ static void sendSettingsJson()
     json += SD_AVAILABLE ? "true" : "false";
     json += ",\"sd_enabled\":";
     json += sdEnabled ? "true" : "false";
+    json += ",\"serial_console\":";
+    json += serialConsoleEnabled ? "true" : "false";
+    json += ",\"serial_console_available\":";
+#ifdef OI_SERIAL_CONSOLE
+    json += "true";
+#else
+    json += "false";
+#endif
     json += ",\"sd_card\":";
     json += haveSDCard ? "true" : "false";
     json += ",\"can_mode\":";
@@ -2712,8 +2837,7 @@ static void sseTick()
   sseClient.print("data: " + out + "\n\n");
 }
 
-// ==================== Sign-in endpoints (/auth/*) ====================
-
+// ==================== Sign-in endpoints (/auth/*) =============
 static String authArgLower(const char* name, unsigned int maxLen)
 {
   String v = server.arg(name).substring(0, maxLen);
@@ -2834,7 +2958,45 @@ static void handleAuthPassword()
   server.send(200, "application/json", "{\"ok\":true}");
 }
 
-// Admin user management. GET lists; POST op=add|remove|role|password.
+// Turn sign-in off again (op=disable): deletes every account, so the device
+// is back to its no-users state exactly as after a BOOT-button reset, but
+// without the reboot. Admin only (the route), and the admin must re-enter
+// their own password (rate-limited like sign-in), so a browser left signed
+// in can't do it in passing.
+static void authDisable()
+{
+  if (!authEnabled() || authReq.session < 0) { authSendError(400, "sign-in is off"); return; }
+  String me = authReq.user; // copy: the table is about to be wiped
+  uint32_t ip = (uint32_t)server.client().remoteIP();
+  uint32_t wait = 0;
+  if (!authLimiter.allowed(ip, me.c_str(), nowMs(), &wait)) {
+    server.sendHeader("Retry-After", String(wait));
+    authSendError(429, "too many attempts, wait a few minutes");
+    return;
+  }
+  String pw = server.arg("password").substring(0, weblogic::PASSWORD_MAX + 1);
+  if (authUsers.verify(me.c_str(), pw.c_str()) < 0) {
+    authLimiter.failure(ip, me.c_str(), nowMs());
+    authSendError(403, "password is incorrect");
+    return;
+  }
+  authUsers.clear();
+  if (!authSave()) {
+    authLoad(); // NVS still holds the accounts: keep them in RAM too
+    authSendError(500, "could not save, sign-in is still on");
+    return;
+  }
+  DBG_OUTPUT_PORT.printf("Auth: all users deleted by %s, sign-in is now off\n", me.c_str());
+  authSessions.revokeAll();
+  authReq = AuthReq();
+  authReq.role = weblogic::ROLE_ADMIN;
+  authClearCookie();
+  ArduinoOTA.begin(); // as at a boot with sign-in off (does nothing if already running)
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+// Admin user management. GET lists; POST op=add|remove|role|password|disable.
 // With sign-in off this is how the first account (an admin) is created,
 // which switches sign-in on and signs its creator in.
 static void handleAuthUsers()
@@ -2856,6 +3018,7 @@ static void handleAuthUsers()
   }
   if (!authCsrfOk()) { authSendError(403, "cross-site request refused"); return; }
   String op = server.arg("op");
+  if (op == "disable") { authDisable(); return; }
   String name = authArgLower("user", 40);
   weblogic::Role role = weblogic::roleFromName(server.arg("role").c_str());
   const char* actor = authReq.user;
@@ -2876,7 +3039,7 @@ static void handleAuthUsers()
     r = authUsers.setPassword(name.c_str(), server.arg("password").c_str());
     if (r == weblogic::USER_OK) authUsersChanged(name.c_str());
   } else {
-    authSendError(400, "op must be add, remove, role or password");
+    authSendError(400, "op must be add, remove, role, password or disable");
     return;
   }
   if (r != weblogic::USER_OK) {
@@ -2921,7 +3084,7 @@ static void handleStreamTicket()
 static void authRecoveryReset(const char* how)
 {
   DBG_OUTPUT_PORT.printf("Auth: all users deleted (%s), rebooting with sign-in off\n", how);
-  authUsers.count = 0;
+  authUsers.clear();
   authSave();
   authSessions.revokeAll();
   delay(200);
@@ -2940,22 +3103,39 @@ static bool authResetPinUsable()
 #endif
 }
 
+#include "src/serial_recovery.h"
+static SerialRecoveryLine recoveryLine;
+#ifdef OI_SERIAL_CONSOLE
+#include "src/serial_can_console.h"
+#else
+static bool consoleSdLoggerActive() { return fastLoggingActive; }
+static bool serialConsoleSetEnabled(bool enabled) {
+  if (enabled) return false;
+  serialConsoleEnabled = false; return true;
+}
+#endif
+
+static void minimalSerialRecoveryTick() {
+  for (unsigned i = 0; i < 128 && DBG_OUTPUT_PORT.available(); ++i) {
+    if (!recoveryLine.push(DBG_OUTPUT_PORT.read())) continue;
+    bool reset = authEnabled();
+    const char* message = reset ? "resetting users and rebooting" : "Auth: no users, nothing to reset";
+    char response[160];
+    int length = recoveryLine.framed
+      ? snprintf(response, sizeof(response), "@oi {\"id\":%lu,\"ok\":true,\"result\":\"%s\"}\n", (unsigned long)recoveryLine.id, message)
+      : snprintf(response, sizeof(response), "%s\n", message);
+    DBG_OUTPUT_PORT.write(reinterpret_cast<const uint8_t*>(response), length);
+    if (reset) authRecoveryReset("serial");
+  }
+}
+
 static void authRecoveryTick()
 {
-  static char line[24];
-  static uint8_t len = 0;
-  while (DBG_OUTPUT_PORT.available()) {
-    int c = DBG_OUTPUT_PORT.read();
-    if (c == '\r' || c == '\n') {
-      line[len] = 0;
-      if (len && strcmp(line, "auth reset") == 0) {
-        if (authEnabled()) authRecoveryReset("serial");
-        else DBG_OUTPUT_PORT.println("Auth: no users, nothing to reset");
-      }
-      len = 0;
-    } else if (len < sizeof(line) - 1) line[len++] = (char)c;
-    else len = 0; // line noise longer than any command: start over
-  }
+#ifdef OI_SERIAL_CONSOLE
+  if (serialConsoleEnabled && consoleTransportSafe()) serialCanConsoleTick();
+  else
+#endif
+    minimalSerialRecoveryTick();
 #if AUTH_RESET_PIN >= 0
   static bool pinReady = false, seenHigh = false;
   static uint32_t lowSince = 0;
@@ -3123,6 +3303,102 @@ private:
 bool AuthRouter::_publicStatic = false;
 static AuthRouter authRouter;
 
+// ==================== MQTT ====================
+// The client and its network waits run in their own task (src/mqtt_publisher):
+// these handlers only read or replace its settings, and mqttTick() below
+// reads the values from the inverter, one short step per loop() pass.
+
+static void handleMqttConfig()
+{
+  if (server.method() != HTTP_POST) { server.send(200, "application/json", mqttPublisher.configJson()); return; }
+  MqttConfig c = mqttPublisher.config();
+  auto flag = [](const String& v) { return v == "1" || v == "true"; };
+  if (server.hasArg("enabled")) c.enabled = flag(server.arg("enabled"));
+  if (server.hasArg("host")) c.host = server.arg("host");
+  if (server.hasArg("port")) c.port = mqttlogic::clampPort(server.arg("port").toInt());
+  if (server.hasArg("user")) c.user = server.arg("user");
+  // Absent = keep the stored password; present and empty = remove it
+  if (server.hasArg("pass")) c.pass = server.arg("pass");
+  if (server.hasArg("client_id")) c.clientId = server.arg("client_id");
+  if (server.hasArg("prefix")) c.prefix = server.arg("prefix");
+  if (server.hasArg("names")) c.names = server.arg("names");
+  if (server.hasArg("interval")) c.intervalSec = mqttlogic::clampInterval(server.arg("interval").toInt());
+  if (server.hasArg("retain")) c.retain = flag(server.arg("retain"));
+  if (c.enabled && !mqttlogic::sanitizeToken(c.host, mqttlogic::HOST_MAX).length()) {
+    server.send(400, "application/json", "{\"error\":\"Set the broker host before enabling MQTT\"}");
+    return;
+  }
+  mqttPublisher.setConfig(c);
+  saveSettings();
+  server.send(200, "application/json", mqttPublisher.configJson());
+}
+
+static void handleMqttStatus()
+{
+  server.send(200, "application/json", mqttPublisher.statusJson());
+}
+
+// One round = every configured name, read in `get` batches (UART) or one
+// SDO read at a time (CAN), one batch per pass so loop() stays responsive.
+static std::vector<std::vector<String>> mqttBatches;
+static size_t mqttBatchIdx = 0;
+static std::vector<mqttlogic::NamedValue> mqttValues;
+static std::vector<String> mqttUnknown;
+static String mqttReadError;
+static uint32_t mqttCacheAttemptMs = 0;
+
+static void mqttTick()
+{
+  if (mqttBatches.empty()) {
+    if (!mqttPublisher.roundDue(millis())) return;
+    std::vector<String> names = mqttlogic::splitNames(mqttPublisher.names());
+    if (canMode) for (const String& n : names) mqttBatches.push_back(std::vector<String>(1, n));
+    else mqttBatches = mqttlogic::batchNames(names);
+    if (mqttBatches.empty()) return;
+    mqttBatchIdx = 0;
+    mqttValues.clear();
+    mqttUnknown.clear();
+    mqttReadError = "";
+  }
+  const std::vector<String>& batch = mqttBatches[mqttBatchIdx];
+  bool abandon = false;
+  if (canMode) {
+    // Never while a firmware update owns the bus
+    if (canFwBusy()) abandon = true;
+    else {
+      // Headless (no browser has loaded the parameter list yet): fetch it,
+      // at most once a minute, as the first json request would
+      if (!canParamCacheLoaded && (!mqttCacheAttemptMs || millis() - mqttCacheAttemptMs > 60000)) {
+        mqttCacheAttemptMs = millis() | 1;
+        canDownloadParamCache();
+      }
+      float val;
+      bool virt = canVirtualFind(batch[0], &val);
+      int id = virt ? -1 : canGetParamId(batch[0]);
+      if (!virt && !canParamCacheLoaded) { mqttReadError = "could not read the parameter list over CAN"; abandon = true; }
+      else {
+        if (!virt) val = id >= 0 ? canReadParamValue(id) : NAN;
+        if (!virt && id < 0) mqttUnknown.push_back(batch[0]);
+        else if (!isnan(val)) mqttValues.push_back({ batch[0], String(val, 2) });
+      }
+    }
+  } else {
+    // One plain 'get' transaction, like the SSE stream's
+    sendCommand("get " + mqttlogic::joinNames(batch));
+    InverterUartPort port;
+    String out = weblogic::readReply(port, 0, UART_TIMEOUT, UART_IDLE_TIMEOUT);
+    mqttlogic::MatchResult m = mqttlogic::matchUartReply(batch, out);
+    if (!m.aligned) mqttReadError = out.length() ? "could not read values: reply didn't match the request"
+                                                 : "could not read values: no reply from the inverter";
+    for (const mqttlogic::NamedValue& v : m.values) mqttValues.push_back(v);
+    for (const String& n : m.unknown) mqttUnknown.push_back(n);
+  }
+  if (abandon || ++mqttBatchIdx >= mqttBatches.size()) {
+    if (!abandon || mqttReadError.length()) mqttPublisher.submitRound(mqttValues, mqttUnknown, mqttReadError);
+    mqttBatches.clear();
+  }
+}
+
 void setup(void){
   DBG_OUTPUT_PORT.begin(115200);
   //Inverter.setRxBufferSize(50000);
@@ -3165,12 +3441,7 @@ void setup(void){
     // driver or, if it had already exited, deleted a stale handle — both
     // hung boards with no card fitted (issue #5). Flags are globals because
     // the task can outlive setup()'s stack frame.
-    xTaskCreate([](void*) {
-      if (SD_MMC.begin("/sdcard", true, false, 40000, 5U))
-        haveSDCard = true;
-      sdInitDone = true;
-      vTaskDelete(NULL);
-    }, "sdinit", 4096, NULL, 1, NULL);
+    startSdMount();
 
     // Wait up to 1 second; a slow card that comes up later still sets haveSDCard
     for (int i = 0; i < 10 && !sdInitDone; i++) {
@@ -3236,6 +3507,8 @@ void setup(void){
   sta_tick.attach(10, staCheck);
 
   MDNS.begin(mdnsHost.c_str());
+
+  mqttPublisher.begin(mdnsHost); // after loadSettings(); starts the client task if enabled
 
   //SERVER INIT
   // ArduinoOTA (port 3232) has no notion of users: it runs only while
@@ -3313,6 +3586,8 @@ void setup(void){
   route("/baud", weblogic::M_ANY, handleBaud);
   route("/settings", weblogic::M_GET, handleSettings);
   route("/settings", weblogic::M_POST, handleSettings);
+  route("/mqtt", weblogic::M_GET | weblogic::M_POST, handleMqttConfig);
+  route("/mqtt/status", weblogic::M_GET, handleMqttStatus);
   #ifndef WEB_VERSION
 #define WEB_VERSION "dev"
 #endif
@@ -3464,26 +3739,27 @@ void setup(void){
       return;
     }
     // Run a single segmented download attempt and report where it ended up
-    const uint32_t bufSize = 49152;
-    uint8_t* buf = (uint8_t*)malloc(bufSize);
-    if (!buf) { server.send(500, "text/json", "{\"error\":\"oom\"}"); return; }
+    CanPreviewSink<24> preview;
+    uint32_t heapBefore = ESP.getFreeHeap();
     bool complete = false;
     uint32_t t0 = millis();
-    uint32_t bytesRead = canSdoReadSegmented(canNodeId, CAN_INDEX_JSON, buf, bufSize - 1, 100, &complete);
+    uint32_t bytesRead = canSdoReadSegmentedTo(canNodeId, CAN_INDEX_JSON, preview.sink(), 49151, 100, &complete);
     uint32_t elapsed = millis() - t0;
     String head = "";
-    for (uint32_t i = 0; i < 24 && i < bytesRead; i++) {
-      char c = (char)buf[i];
+    for (size_t i = 0; i < preview.length; i++) {
+      char c = preview.bytes[i];
       if (c == '"' || c == '\\') head += '\\';
       head += (c >= 32 && c < 127) ? c : '.';
     }
-    free(buf);
     String r = "{\"nodeId\":" + String(canNodeId) +
                ",\"bytes\":" + String(bytesRead) +
                ",\"complete\":" + (complete ? "true" : "false") +
                ",\"stage\":" + String(canSegStatus.stage) +
                ",\"cmd\":" + String(canSegStatus.cmd) +
                ",\"ms\":" + String(elapsed) +
+               ",\"heap_before\":" + String(heapBefore) +
+               ",\"heap_free\":" + String(ESP.getFreeHeap()) +
+               ",\"heap_largest\":" + String(ESP.getMaxAllocHeap()) +
                ",\"head\":\"" + head + "\"}";
     server.send(200, "text/json", r);
   });
@@ -3529,6 +3805,7 @@ void setup(void){
 
 void binaryLoggingStart()
 {
+  if (binaryLoggingFault) return; // explicit confirmed stop/recovery required
   if(createNextSDFile())
   {
     sendCommand(""); //flush out buffer in case just had power up
@@ -3539,6 +3816,10 @@ void binaryLoggingStart()
     {
       uart_set_baudrate(INVERTER_PORT, 2250000);
       fastLoggingActive = true;
+      indexSDIObuffer = blockCountSD = 0;
+#ifdef OI_SERIAL_CONSOLE
+      consoleLogPath = dataFile.name();
+#endif
       DBG_OUTPUT_PORT.println("Binary logging started");
     }
     else //no response - in case it did actually switch but we missed response send the turn off command
@@ -3557,8 +3838,11 @@ void binaryLoggingStart()
   }
 }
 
-void binaryLoggingStop()
+void binaryLoggingStop(bool forceLocalStop)
 {
+  // After a local stop (SD write fault) the ESP is back at 115200 but the
+  // target may still stream at 2.25M: send the stop at the target's rate.
+  uart_set_baudrate(INVERTER_PORT, 2250000);
   uart_write_bytes(INVERTER_PORT, "\n", 1);
   delay(1);
   uart_write_bytes(INVERTER_PORT, "binarylogging 0", strnlen("binarylogging 0", UART_MESSBUF_SIZE));
@@ -3569,18 +3853,33 @@ void binaryLoggingStop()
   uart_flush(INVERTER_PORT);
   //data should now have stopped so send command again and check response
   sendCommand("binarylogging 0");
-  if (uart_readStartsWith("OK"))
+  bool confirmed = uart_readStartsWith("OK");
+  bool writeFailed = false;
+  if (confirmed || forceLocalStop)
   {
     uart_set_baudrate(INVERTER_PORT, 115200);
     fastUart = false;
     fastLoggingActive = false;
+    // Preserve a final partial block; small recordings used to be empty.
+    if (indexSDIObuffer) {
+      if (dataFile.write(SDIObuffer, indexSDIObuffer) != indexSDIObuffer) {
+        binaryLoggingFault = writeFailed = true;
+#ifdef OI_SERIAL_CONSOLE
+        consoleLogError = "SD final block write failed";
+#endif
+      }
+      indexSDIObuffer = 0;
+    }
     dataFile.flush(); //make sure up to date
     dataFile.close();
-    DBG_OUTPUT_PORT.println("Binary logging terminated");
+    DBG_OUTPUT_PORT.println(confirmed ? "Binary logging terminated" : "Binary logging stopped locally; target stop unconfirmed");
+    if (confirmed && !forceLocalStop && !writeFailed) binaryLoggingFault = false;
   }
   else
   { //assume still logging so try again next time round
-    uart_set_baudrate(INVERTER_PORT, 2250000);
+    // Only an active logger keeps reading at 2.25M. With a latched fault
+    // logging is off, and the web UI's commands must go out at 115200.
+    if (fastLoggingActive) uart_set_baudrate(INVERTER_PORT, 2250000);
   }
   delay(10);
   uart_flush(INVERTER_PORT);
@@ -3604,7 +3903,10 @@ void loop(void){
   // SSE value stream (gauges page). Never while binary logging owns the
   // UART at its own baud rate — though logging only runs with no WiFi
   // clients, so the two can't really coexist anyway.
-  if (!fastLoggingActive) sseTick();
+  if (!fastLoggingActive) {
+    sseTick();
+    mqttTick();
+  }
 
   // AP-fallback mode transitions (drop the AP once the station is up, bring
   // it back if the station falls over) — checked every 15 s
@@ -3639,7 +3941,16 @@ void loop(void){
         indexSDIObuffer += bytesRead;
         if(indexSDIObuffer >= SDIO_BUFFER_SIZE)
         {
-          dataFile.write(SDIObuffer, SDIO_BUFFER_SIZE);
+          if (dataFile.write(SDIObuffer, SDIO_BUFFER_SIZE) != SDIO_BUFFER_SIZE) {
+            binaryLoggingFault = true;
+            indexSDIObuffer = 0; // do not replay a partially written block
+#ifdef OI_SERIAL_CONSOLE
+            consoleLogError = "SD binary block write failed; target stop may be unconfirmed";
+            consoleLogAuto = false;
+#endif
+            binaryLoggingStop(true); // close the failing file even without target ACK
+            return;
+          }
           indexSDIObuffer = 0;
           blockCountSD++;
           if(blockCountSD >= FLUSH_WRITES)
@@ -3652,7 +3963,11 @@ void loop(void){
     }
     else //not active so start
     {
-      if(haveSDCard && fastLoggingEnabled && (startLogAttempt < 3) && (millis() > LOG_DELAY_VAL))
+      if(
+#ifdef OI_SERIAL_CONSOLE
+         consoleLogAuto &&
+#endif
+         !binaryLoggingFault && !canMode && haveSDCard && fastLoggingEnabled && (startLogAttempt < 3) && (millis() > LOG_DELAY_VAL))
       {
         startLogAttempt++;
         binaryLoggingStart();
