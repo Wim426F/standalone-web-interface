@@ -54,6 +54,7 @@ export const ROUTES = [
   ['/update', M.GET | M.POST, PERM.ADMIN],
   ['/fwupdate', M.ANY, PERM.ADMIN],
   ['/can-fwupdate', M.ANY, PERM.ADMIN],
+  ['/canlog', M.GET | M.POST, PERM.ADMIN],
   ['/reboot', M.ANY, PERM.ADMIN],
 ];
 export const METHOD_BITS = M;
