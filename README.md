@@ -113,11 +113,15 @@ gs_usb/candleLight, PCAN, Kvaser, Vector). See [`pyapp/README.md`](pyapp/README.
    esptool.py --chip esp32s3 write_flash 0x0 esp32s3_vX.Y-0x000.bin   # ESP32-S3
    ```
 
-3. **Connect.** Join the board's Wi-Fi access point and browse to http://192.168.4.1/ - or, once
-   it is on your network (Settings → Wi-Fi), to http://inverter.local/ (or `<device name>.local`).
+3. **Connect.** Join the board's Wi-Fi access point (`ESP_XXXXXX`; on a fresh install its password
+   is `inverter123`, so change it under Settings → Wi-Fi) and browse to http://192.168.4.1/ - or,
+   once it is on your network (Settings → Wi-Fi), to http://inverter.local/ (or `<device name>.local`).
 
-4. **Pick a transport** in **Settings → Device & Connection**: **UART** (the default) or **CAN bus**,
-   then Save. In CAN mode, scan for devices: the first node found becomes the boot default.
+4. **Pick a transport.** On a fresh install a guided setup opens: choose **UART** or **CAN bus**,
+   then your board's preset (or custom pins), and it saves and checks the link, scanning for
+   devices in CAN mode. You can run it again, or set everything by hand, in **Settings → Device &
+   Connection**. In CAN mode the first node found becomes the boot default. Updates keep your
+   settings and never show the setup.
 
 ## Features
 
@@ -222,6 +226,7 @@ board presets fill them in one tap (only the presets for the running chip are of
 | Wemos D1 Mini ESP32 and most ESP32 dev boards | ESP32 · `esp32_*` | UART to the inverter: RX GPIO1, TX GPIO3 by default (the Wemos-on-OpenInverter/ZombieVerter wiring); any pins can be set | *Wemos + OpenInverter (TX3 / RX1)*, *ESP32 default UART0* |
 | Generic ESP32 + CAN transceiver | ESP32 · `esp32_*` | CAN RX GPIO4, TX GPIO5 | *Generic ESP32 (GPIO4/5)* |
 | LilyGO T-CAN485 | ESP32 · `esp32_*` | CAN RX 26, TX 27, with the transceiver power (16) and standby (23, active low) pins driven | *LilyGO T-CAN485* |
+| ESP32 CanLite | ESP32 · `esp32_*` (build env `esp32_canlite`) | CAN RX 26, TX 25, activity LED on GPIO5 (pulses on each CAN transmit) | *ESP32 CanLite* |
 | LilyGO T-2CAN | ESP32-S3 · `esp32s3_*` | Built-in CAN: RX 6, TX 7 | *LilyGO T-2CAN* |
 | Waveshare ESP32-S3-RS485-CAN | ESP32-S3 | Built-in CAN: RX 16, TX 15 | *Waveshare ESP32-S3-RS485-CAN* |
 

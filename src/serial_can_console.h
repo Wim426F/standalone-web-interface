@@ -70,7 +70,7 @@ static bool consoleStartBus(int speed, int tx, int rx) {
     return false;
   }
   canMode = true; canSpeed = speed; canTxPin = tx; canRxPin = rx;
-  canParamCacheLoaded = false; canParamJson = "";
+  canParamCacheLoaded = false; canParamJson = ""; canCacheAttemptMs = 0;
   saveSettings();
   return true;
 }
@@ -186,7 +186,8 @@ static String consoleRun(const serialcli::Words& w, bool& ok) {
       tx = t; rx = r;
     }
     if (!consolePin(tx, true) || !consolePin(rx, false) || tx == rx ||
-        tx == canPwrPin || tx == canEnPin || rx == canPwrPin || rx == canEnPin) return "invalid or conflicting CAN pins";
+        tx == canPwrPin || tx == canEnPin || rx == canPwrPin || rx == canEnPin ||
+        tx == canLedPin || rx == canLedPin) return "invalid or conflicting CAN pins";
     if (!consoleStartBus(a == 125 ? 0 : a == 250 ? 1 : 2, tx, rx)) return "CAN driver init failed";
     ok = true; return "CAN enabled; settings saved";
   }
@@ -205,7 +206,7 @@ static String consoleRun(const serialcli::Words& w, bool& ok) {
   }
   if (w.is(0, "node") && w.count == 2) {
     if (!number(w.args[1], 127, a) || !a) return "node must be 1..127";
-    canNodeId = a; canParamCacheLoaded = false; canParamJson = "";
+    canNodeId = a; canParamCacheLoaded = false; canParamJson = ""; canCacheAttemptMs = 0;
     saveSettings(); ok = true; return "active node selected (saved GUI boot-default still takes precedence)";
   }
   if (!canMode || !canDriverIsRunning()) return "CAN not running; use bus <125|250|500> [tx rx]";
@@ -300,7 +301,7 @@ static String consoleRun(const serialcli::Words& w, bool& ok) {
     if (!valid) return "invalid mapping command; use help";
   }
   if ((db && w.count == 2) || !canParamCacheLoaded) {
-    canParamCacheLoaded = false; canParamJson = "";
+    canParamCacheLoaded = false; canParamJson = ""; canCacheAttemptMs = 0;
     if (!canDownloadParamCache()) return "parameter database download failed";
   }
   if (db) { ok = true; return canParamJson; }
