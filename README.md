@@ -141,7 +141,8 @@ over UART.
 **Spot values** - every live value, searchable, with favourites, ~10 Hz
 streaming of favourites and optional per-row sparklines.
 
-**Data logger** - log chosen values to a downloadable file.
+**Data logger** - log chosen values to a downloadable file, or capture raw
+RX+TX CAN frames to a binary log on the SD card ([Raw CAN logging](doc/RAW_CAN_LOG.md)).
 
 </td>
 <td width="50%" valign="top">
@@ -424,7 +425,8 @@ Maintenance commands require `OI_SERIAL_CONSOLE` and are off by default even
 in that build. An admin enables Settings → Device & Connection → serial access
 (which bypasses users and roles). Standard builds keep only `auth reset` recovery.
 See [Serial CANopen CLI](doc/SERIAL_CAN_CLI.md) for wiring, commands and framing.
-The CLI also controls SD logging, records selected CAN values as CSV and downloads
+The CLI also controls SD logging, records selected CAN values as CSV, captures
+raw CAN frames (`log can`) and downloads
 closed SD files with chunk CRC checks (`sd`, `log`, and host `download` commands).
 Coding agents can use the [real ECU development workflow](doc/ECU_AGENT_GUIDE.md)
 for target identification, snapshots, controlled writes, flashing and recovery.

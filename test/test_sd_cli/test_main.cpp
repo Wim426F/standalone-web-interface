@@ -69,6 +69,18 @@ static bool readOk;
 struct CanSdoResult { bool ok; int32_t value; };
 static CanSdoResult canSdoReadChecked(uint8_t, uint16_t, uint8_t, uint32_t timeout = 200) { ++readRequests; if (!readOk) clockMs += timeout; return {readOk, 128}; }
 static float canDecodeValue(int32_t raw) { return raw / 32.0f; }
+// Raw CAN logger seams (real implementation in src/can_raw_logger.cpp)
+static bool canRawLogStubActive, canRawLogStubStartOk;
+static bool canRawLogActive() { return canRawLogStubActive; }
+static void canRawLogStop() { canRawLogStubActive = false; }
+static bool canRawLogStart(String& err) {
+  if (!canRawLogStubStartOk) { err = "stub refused"; return false; }
+  canRawLogStubActive = true; err = ""; return true;
+}
+static String canRawLogStatusJson() {
+  return String("{\"active\":") + (canRawLogStubActive ? "true" : "false") +
+    ",\"path\":\"\",\"frames\":0,\"bytes\":0,\"drops\":0,\"error\":\"\"}";
+}
 #include "serial_sd_console.h"
 void binaryLoggingStart() { fastLoggingActive = true; }
 void binaryLoggingStop(bool) { fastLoggingActive = false; binaryLoggingFault = false; }
@@ -78,6 +90,7 @@ void setUp() {
   haveSDCard = sdEnabled = sdInitDone = canMode = readOk = canParamCacheLoaded = true;
   sdInitRunning = fastLoggingActive = false; consoleLogAuto = true;
   binaryLoggingFault = false; metadataLookups = readRequests = 0;
+  canRawLogStubActive = canRawLogStubStartOk = false;
   consoleLogError = consoleLogPath = ""; clockMs = 100;
 }
 void tearDown() { consoleCsvStop(); }
@@ -138,6 +151,20 @@ static void test_low_space_and_write_failure_do_not_delete_files() {
   TEST_ASSERT_FALSE(consoleCsvActive); TEST_ASSERT_TRUE(consoleLogError.indexOf("write failed") >= 0);
   TEST_ASSERT_EQUAL_STRING("original", files["/keep"]->bytes.c_str());
 }
+static void test_log_can_commands_delegate_to_raw_logger() {
+  bool ok;
+  String status = command("log can status", ok);
+  TEST_ASSERT_TRUE(ok); TEST_ASSERT_TRUE(status.indexOf("\"active\":false") >= 0);
+  command("log can start", ok); TEST_ASSERT_FALSE(ok); // stub refuses by default
+  canRawLogStubStartOk = true;
+  status = command("log can start", ok);
+  TEST_ASSERT_TRUE(ok); TEST_ASSERT_TRUE(status.indexOf("\"active\":true") >= 0); TEST_ASSERT_TRUE(canRawLogStubActive);
+  command("log can stop", ok); TEST_ASSERT_TRUE(ok); TEST_ASSERT_FALSE(canRawLogStubActive);
+  command("log can", ok); TEST_ASSERT_FALSE(ok);
+  command("log can bogus", ok); TEST_ASSERT_FALSE(ok);
+  status = command("log status", ok);
+  TEST_ASSERT_TRUE(ok); TEST_ASSERT_TRUE(status.indexOf("\"canlog\":") >= 0);
+}
 static void test_invalid_names_intervals_and_no_card() {
   bool ok;
   for (const char* cmd : {"log start 99 version", "log start 60001 version", "log start 100 version,", "log start 100 version,missing", "log start 100 =formula"}) {
@@ -153,6 +180,7 @@ int main() {
   RUN_TEST(test_can_csv_records_strict_values_and_stops);
   RUN_TEST(test_can_read_failure_pauses_at_first_short_timeout);
   RUN_TEST(test_low_space_and_write_failure_do_not_delete_files);
+  RUN_TEST(test_log_can_commands_delegate_to_raw_logger);
   RUN_TEST(test_invalid_names_intervals_and_no_card);
   return UNITY_END();
 }

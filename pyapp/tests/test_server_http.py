@@ -4,20 +4,27 @@ import http.client
 import json
 import socket
 import threading
+from pathlib import Path
 
 import pytest
 
+from openinverter_web.canlog import iter_records
+from openinverter_web.canlog_service import CanlogService
 from openinverter_web.server import App, make_server
 
 
 @pytest.fixture
 def web(rig):
-    app = App(rig.storage, rig.settings, rig.bus, rig.device, rig.virtual, rig.flasher)
+    canlog = CanlogService(rig.settings, rig.storage, rig.flasher)
+    rig.bus.set_raw_tap(canlog.push)  # cli.py wires the same tap in production
+    app = App(rig.storage, rig.settings, rig.bus, rig.device, rig.virtual,
+              rig.flasher, canlog)
     httpd = make_server(app, "127.0.0.1", 0)
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     yield app.http_port
     app.running = False
+    canlog.stop()
     httpd.shutdown()
     httpd.server_close()
 
@@ -188,6 +195,36 @@ def test_redesign_assets(web):
                  "/inverter.js", "/fonts/intertight.woff2", "/fonts/jbmono.woff2"):
         status, body = get(web, path)
         assert status == 200 and len(body) > 50, path
+
+
+def test_canlog_http_flow(web, rig):
+    status, body = get(web, "/canlog")
+    data = json.loads(body)
+    assert status == 200 and data["active"] is False and data["frames"] == 0
+
+    status, body = post(web, "/canlog", "start=1")
+    data = json.loads(body)
+    assert status == 200 and data["active"] is True and data["path"].endswith(".bin")
+
+    status, body = post(web, "/canlog", "bogus=1")
+    assert status == 400 and json.loads(body)["error"] == "expected start=1 or stop=1"
+    status, body = post(web, "/canlog", "start=1")
+    assert status == 409 and json.loads(body)["error"] == "raw CAN logger already active"
+
+    rig.bus.send(0x321, b"\xAA\xBB")  # a known TX frame for the record check
+    rig.wait(lambda: json.loads(get(web, "/canlog")[1])["frames"] >= 2,
+             msg="canlog frames from sim RX + our TX")
+
+    status, body = post(web, "/canlog", "stop=1")
+    data = json.loads(body)
+    assert status == 200 and data["active"] is False and data["frames"] >= 2
+    assert Path(data["path"]).is_file()
+
+    recs = list(iter_records(data["path"]))
+    assert any(r["id"] == 0x321 and r["data"] == b"\xaa\xbb" and r["tx"]
+               for r in recs)  # the frame we sent
+    assert any(r["id"] == 0x123 and not r["tx"] for r in recs)  # sim broadcast
+    assert all(r["dlc"] <= 8 for r in recs)
 
 
 def test_stub_endpoints(web):

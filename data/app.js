@@ -2726,6 +2726,67 @@ const Plot = () => {
 
 // ==================== Logger ====================
 
+// Raw CAN bus recording: every RX and TX frame to a canlog-*.bin file (SD
+// card root on the ESP32, data/canlog/ on the PC backend) — identical binary
+// layout on both, convert with tools/canlog2csv.py. Same status shape as the
+// firmware's /canlog (active, path, frames, bytes, drops, error).
+const CanlogCard = () => {
+  const { state } = useContext(Store);
+  const [st, setSt] = useState(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    const poll = async () => {
+      try {
+        const r = await fetch('/canlog');
+        if (!r.ok) return; // viewers on the ESP32 get 403 — card stays gated anyway
+        const j = await r.json();
+        if (live) setSt(j);
+      } catch (e) { /* offline — keep the last known status */ }
+    };
+    poll();
+    const t = setInterval(poll, 2000);
+    return () => { live = false; clearInterval(t); };
+  }, []);
+
+  const act = async (body) => {
+    setBusy(true); setErr('');
+    try {
+      const r = await fetch('/canlog', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body,
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) setErr(j.error || 'HTTP ' + r.status);
+      if (j.active !== undefined) setSt(j);
+    } catch (e) { setErr(e.message); }
+    setBusy(false);
+  };
+
+  const active = st && st.active;
+  return html`
+    <h3 class="underline">CAN Bus Recording</h3>
+    <p style="font-size:.72rem;color:var(--text3);margin:.2rem 0 .5rem;max-width:350px">
+      Records every CAN frame received and sent (${state.backendPc ? 'to data/canlog/ on this PC' : 'to canlog-*.bin on the SD card'}).
+      Convert a log with <b>tools/canlog2csv.py</b>.
+    </p>
+    ${active
+      ? html`<button disabled=${busy} onclick=${() => act('stop=1')}><${Icon} n="recstop" />Stop recording</button>`
+      : html`<button disabled=${busy} onclick=${() => act('start=1')}><${Icon} n="record" />Start recording</button>`}
+    ${st && html`<p style="font-size:.75rem;margin:.5rem 0 0">
+      ${st.frames.toLocaleString()} frames · ${fmtSize(st.bytes)}
+      ${st.drops > 0 ? html` · <span style="color:var(--red)" title="Ring buffer overflow — frames discarded">${st.drops.toLocaleString()} dropped</span>` : ''}
+      ${st.path ? html`<br /><span style="color:var(--text3);word-break:break-all">${st.path}</span>` : ''}
+    </p>`}
+    ${!state.backendPc && st && st.path && !active && html`
+      <a href=${st.path + '?download=1'} download style="font-size:.75rem"><${Icon} n="download" />Download last log</a>`}
+    ${(err || (st && st.error)) && html`<p role="alert" style="color:var(--red);font-size:.75rem;margin:.35rem 0 0;max-width:350px">${err || st.error}</p>`}
+  `;
+};
+
 const Logger = () => {
   const { state, dispatch } = useContext(Store);
   const [logItems, setLogItems] = useState([]);
@@ -2821,6 +2882,8 @@ const Logger = () => {
           </div>
         `)}
         ${!state.logging && html`<button onclick=${() => setLogItems([...logItems, { name: '' }])}><${Icon} n="plus" />Add field to log</button>`}
+        ${(state.backendPc || state.canMode) && html`
+          <${Gate} need="admin"><${CanlogCard} /></${Gate}>`}
       </div>
       <div class="main-left">
         <div style="display:flex;align-items:center;gap:12px;margin-bottom:.75rem">

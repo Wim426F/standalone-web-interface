@@ -59,3 +59,23 @@ long-term endurance, power-loss recovery, large-file limits, card removal during
 writing, or high-speed UART binary logging on a UART-connected target. Current
 S3 builds still deliberately disable SD_MMC. Download CRC validates transferred
 chunks; local SHA-256 is not an independent whole-file hash calculated on the SD.
+
+## Raw CAN recording (added after this report)
+
+The raw CAN logger (`log can start|stop|status`, `/canlog`, Logger tab card;
+see [RAW_CAN_LOG.md](../RAW_CAN_LOG.md)) was added after the bench run above
+and has **not** been exercised on this card. Coverage so far:
+
+- 131 native C++ tests pass, including `test_can_raw_logger` (ring push/pop,
+  overflow drop counting, start/stop state machine, rotation, SD-failure
+  latching against the simulated filesystem) and extended `test_sd_cli` cases
+  for the new commands and the nested `canlog` status object.
+- 67 Python tests pass, including the shared format/converter, the PC
+  `CanlogService` lifecycle/fault/rotation behavior and the `/canlog` HTTP
+  contract against the live server with the simulator bus.
+- Both firmware targets build (classic ESP32 with the reduced 1024-record ring
+  for DRAM, S3 with the full 4096-record ring).
+
+Open hardware questions for the next bench session: sustained 500 kbit/s
+recording without drops on the WeAct board, SD-full rotation against a real
+near-full card, and card-removal-during-write behavior.

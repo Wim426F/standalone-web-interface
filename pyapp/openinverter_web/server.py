@@ -84,13 +84,14 @@ def _detect_socketcan_channels():
 class App:
     """Shared state wired together by the CLI."""
 
-    def __init__(self, storage, settings, bus, device, virtual, flasher):
+    def __init__(self, storage, settings, bus, device, virtual, flasher, canlog):
         self.storage = storage
         self.settings = settings
         self.bus = bus
         self.device = device
         self.virtual = virtual
         self.flasher = flasher
+        self.canlog = canlog
         self.webroot = frontend_dir()
         self.http_port = 0
         self.running = True
@@ -223,6 +224,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/fwupdate-status":
             return self._tjson(app.flasher.status())
 
+        if path == "/canlog":
+            return self._handle_canlog(method, q)
+
         if path == "/reboot":
             return self._text("Not applicable on PC")
 
@@ -350,6 +354,24 @@ class Handler(BaseHTTPRequestHandler):
         app.bus.reconfigure()
         app.device.invalidate()  # node/adapter may have changed
         return self._tjson('{"result":"ok"}')
+
+    def _handle_canlog(self, method, q):
+        """GET → status JSON; POST start=1|stop=1 → act, then status.
+        Mirrors the firmware's handleCanLog (409 on a refused start)."""
+        app = self.app
+        if method == "POST":
+            q = self._merged_form(q)
+            if q.get("start") == "1":
+                ok, err = app.canlog.start()
+                if not ok:
+                    return self._tjson({"error": err}, 409)
+            elif q.get("stop") == "1":
+                ok, err = app.canlog.stop()
+                if not ok:
+                    return self._tjson({"error": err}, 409)
+            else:
+                return self._tjson({"error": "expected start=1 or stop=1"}, 400)
+        return self._tjson(app.canlog.status())
 
     def _handle_fwupdate(self, q):
         app = self.app

@@ -333,6 +333,34 @@ hardware pass solely from simulated filesystem tests or a successful build.
 The [real SD smoke-test report](testing/SD_SERIAL_LOGGING.md) records successful
 CSV recording and multi-chunk downloads on the demonstrated 64 GB card.
 
+### Record raw CAN frames on SD
+
+For bus-level evidence (every RX and TX frame at bus rate, not sampled values)
+use the raw logger instead of the CSV recorder:
+
+```python
+sd = json.loads(cli.checked("sd status")["result"])
+assert sd["mounted"], sd
+rec = json.loads(cli.checked("log can start")["result"])  # {"active":true,"path":"/canlog-…bin",...}
+try:
+    time.sleep(5)
+finally:
+    stopped = json.loads(cli.checked("log can stop")["result"])
+assert not stopped["active"] and not stopped["error"], stopped
+assert stopped["frames"] > 0, stopped
+local = Path.cwd() / (Path(rec["path"]).name)
+artifact = cli.download(rec["path"], local)
+```
+
+The 20-byte-per-frame binary file (32-byte header with start epoch, bitrate and
+node id) is identical to the PC backend's format; convert with
+`python tools/canlog2csv.py FILE -o OUT.csv`. Below a 2 MiB free-space floor
+the logger deletes only its own oldest `canlog-*` files and refuses to start
+(or stops) only when none remain — other files are never touched. Starting
+fails while a CAN firmware update owns the bus; a latched fault clears only on
+`log can stop` or `log stop`. Full format and behavior:
+[RAW_CAN_LOG.md](RAW_CAN_LOG.md).
+
 ### Communication and recovery
 
 | Symptom | Next action |

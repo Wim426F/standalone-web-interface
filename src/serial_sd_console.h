@@ -21,13 +21,14 @@ static void consoleCsvStop() {
 }
 
 static String consoleLogStatus() {
-  return "{\"active\":" + String(consoleCsvActive || fastLoggingActive ? "true" : "false") +
-    ",\"mode\":\"" + (consoleCsvActive ? String("can_csv") : fastLoggingActive ? String("uart_binary") : String("idle")) +
+  return "{\"active\":" + String(consoleCsvActive || fastLoggingActive || canRawLogActive() ? "true" : "false") +
+    ",\"mode\":\"" + (consoleCsvActive ? String("can_csv") : fastLoggingActive ? String("uart_binary") : canRawLogActive() ? String("can_raw") : String("idle")) +
     "\",\"auto\":" + (consoleLogAuto ? "true" : "false") +
     ",\"path\":\"" + jsonEscape(consoleLogPath) + "\",\"rows\":" + String(consoleCsvRows) +
     ",\"read_errors\":" + String(consoleCsvErrors) + ",\"interval_ms\":" + String(consoleCsvInterval) +
     ",\"binary_fault\":" + (binaryLoggingFault ? "true" : "false") +
-    ",\"error\":\"" + jsonEscape(consoleLogError) + "\"}";
+    ",\"error\":\"" + jsonEscape(consoleLogError) + "\"" +
+    ",\"canlog\":" + canRawLogStatusJson() + "}";
 }
 
 static String consoleSd(const serialcli::Words& w, bool& ok) {
@@ -103,8 +104,20 @@ static String consoleSd(const serialcli::Words& w, bool& ok) {
 static String consoleLog(const serialcli::Words& w, bool& ok) {
   using namespace serialcli;
   if (w.is(1, "status") && w.count == 2) { ok = true; return consoleLogStatus(); }
+  if (w.is(1, "can")) {
+    if (w.count != 3) return "usage: log can start | log can stop | log can status";
+    if (w.is(2, "status")) { ok = true; return canRawLogStatusJson(); }
+    if (w.is(2, "start")) {
+      String err;
+      bool started = canRawLogStart(err);
+      ok = started;
+      return started ? canRawLogStatusJson() : err;
+    }
+    if (w.is(2, "stop")) { canRawLogStop(); ok = true; return canRawLogStatusJson(); }
+    return "usage: log can start | log can stop | log can status";
+  }
   if (w.is(1, "stop") && w.count == 2) {
-    consoleLogAuto = false; consoleCsvStop();
+    consoleLogAuto = false; consoleCsvStop(); canRawLogStop();
     if (fastLoggingActive || binaryLoggingFault) binaryLoggingStop(false);
     ok = !fastLoggingActive && !binaryLoggingFault; return ok ? consoleLogStatus() : "UART logger stop not confirmed; check target/recover before restarting";
   }
@@ -124,7 +137,7 @@ static String consoleLog(const serialcli::Words& w, bool& ok) {
   }
   uint32_t interval;
   if (!w.is(1, "start") || w.count != 4 || !number(w.args[2], 60000, interval) || interval < 100)
-    return "usage: log status | start INTERVAL_MS NAME[,NAME...] | binary | stop | auto";
+    return "usage: log status | can start/stop/status | start INTERVAL_MS NAME[,NAME...] | binary | stop | auto";
   if (!canMode || !canDriverIsRunning()) return "CSV logger requires running CAN";
   if (!canParamCacheLoaded && !canDownloadParamCache()) return "parameter database download failed";
   String names = w.args[3]; uint8_t count = 0; int pos = 0;

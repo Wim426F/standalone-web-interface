@@ -65,6 +65,7 @@
 using weblogic::jsonEscape;
 using weblogic::findArrayEnd;
 #include "src/mqtt_publisher.h"
+#include "src/can_raw_logger.h"
 
 #ifndef DBG_OUTPUT_PORT
 #define DBG_OUTPUT_PORT Serial2
@@ -187,6 +188,7 @@ static VirtualVal virtVals[VIRT_MAX];
 static int virtCount = 0;
 
 static void canVirtualRxHook(const twai_message_t* f) {
+  canRawLogPushRx(f); // raw CAN logger tap (no-op unless a session is active)
   for (int i = 0; i < virtCount; i++) {
     VirtualVal& v = virtVals[i];
     if (f->identifier != v.id) continue;
@@ -199,6 +201,11 @@ static void canVirtualRxHook(const twai_message_t* f) {
     v.value = (float)sv * v.gain + v.offset;
     v.valid = true;
   }
+}
+
+// Raw CAN logger TX tap: canDriverSend() calls this after a successful queue.
+static void canRawLogTxHook(const twai_message_t* f) {
+  canRawLogPushTx(f->identifier, f->data, f->data_length_code, f->extd != 0, f->rtr != 0);
 }
 
 // Pull a value field out of a flat JSON object substring
@@ -277,7 +284,8 @@ static volatile uint8_t canFwState = CANFW_IDLE;
 // True while the CAN firmware-update task owns the TWAI driver. Every handler
 // that reinits the driver or injects frames must refuse while this holds —
 // tearing the driver down under the task kills the transfer mid-flash.
-static bool canFwBusy() { return canFwState == CANFW_WAITBOOT || canFwState == CANFW_FLASHING; }
+// Non-static: src/can_raw_logger.h declares it as a seam for the CAN logger.
+bool canFwBusy() { return canFwState == CANFW_WAITBOOT || canFwState == CANFW_FLASHING; }
 static volatile uint16_t canFwPage = 0;
 static volatile uint16_t canFwPages = 0;
 static String canFwMsg = "";
@@ -681,6 +689,19 @@ bool createNextSDFile()
     return false;
 }
 
+// Seam for src/can_raw_logger.h: RTC wall-clock stamp for /canlog-*.bin
+// filenames and the log header's epoch field. Same source as createNextSDFile().
+bool canLogNowStamp(String& stamp, uint64_t& epochMs) {
+  if (!haveRTC) return false;
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d-%02d-%02d-%02d",
+           int_rtc.getYear(), int_rtc.getMonth(), int_rtc.getDay(),
+           int_rtc.getHour(), int_rtc.getMinute(), int_rtc.getSecond());
+  stamp = buf;
+  epochMs = (uint64_t)int_rtc.getEpoch() * 1000;
+  return true;
+}
+
 uint32_t deleteOldest(uint64_t spaceRequired)
 {
   time_t oldestTime = 0;
@@ -704,12 +725,12 @@ uint32_t deleteOldest(uint64_t spaceRequired)
     fileCount = 0;
     while(file = root.openNextFile())
     {
+      String fname = file.name();
+      fname.remove(0,1); //lose starting /
       if(haveRTC)
         t = file.getLastWrite();
       else
       {
-        String fname = file.name();
-        fname.remove(0,1); //lose starting /
         t = fname.toInt()+1; //make sure 0 special case isnt used
         if(t > nextIndex)
           nextIndex = t;
@@ -717,11 +738,17 @@ uint32_t deleteOldest(uint64_t spaceRequired)
       if(!file.isDirectory())
       {
         fileCount++;
-        if((oldestTime==0) || (t<oldestTime))
+        // Raw CAN logs are managed by the CAN logger's own rotation
+        // (canLogDeleteOldest): never delete them here, not even when
+        // they are the oldest file on the card.
+        if(!fname.startsWith("canlog-"))
         {
-          oldestTime = t;
-          oldestFileName = "/";
-          oldestFileName += file.name();
+          if((oldestTime==0) || (t<oldestTime))
+          {
+            oldestTime = t;
+            oldestFileName = "/";
+            oldestFileName += file.name();
+          }
         }
       }
       file.close();
@@ -2135,6 +2162,26 @@ static void handleCanFwStatus()
     ",\"message\":\"" + msg + "\"}");
 }
 
+// Raw CAN bus logger control: GET → status JSON, POST start=1|stop=1 → act.
+static void handleCanLog()
+{
+  if (server.method() == HTTP_POST) {
+    if (server.arg("start") == "1") {
+      String err;
+      if (!canRawLogStart(err)) {
+        server.send(409, "text/json", "{\"error\":\"" + jsonEscape(err) + "\"}");
+        return;
+      }
+    } else if (server.arg("stop") == "1") {
+      canRawLogStop();
+    } else {
+      server.send(400, "text/json", "{\"error\":\"expected start=1 or stop=1\"}");
+      return;
+    }
+  }
+  server.send(200, "text/json", canRawLogStatusJson());
+}
+
 static void handleUpdate()
 {
   // Route to the CAN bootloader flow when in CAN mode
@@ -3412,6 +3459,7 @@ void setup(void){
   authLoad(); // users (NVS): decides whether sign-in is required
   canVirtualLoad();
   canDriverSetRxHook(canVirtualRxHook);
+  canDriverSetTxHook(canRawLogTxHook);
   initUART(); 
   
 
@@ -3583,6 +3631,7 @@ void setup(void){
   route("/fwupdate", weblogic::M_ANY, handleUpdate);
   route("/can-fwupdate", weblogic::M_ANY, handleCanFwUpdate);
   route("/fwupdate-status", weblogic::M_ANY, handleCanFwStatus);
+  route("/canlog", weblogic::M_GET | weblogic::M_POST, handleCanLog);
   route("/baud", weblogic::M_ANY, handleBaud);
   route("/settings", weblogic::M_GET, handleSettings);
   route("/settings", weblogic::M_POST, handleSettings);
@@ -3917,9 +3966,11 @@ void loop(void){
   }
 
   // Pump CAN RX while idle so virtual spot values keep updating between
-  // HTTP requests (frames pass through the RX hook). Never during a
-  // firmware update — its task owns the bus.
-  if (canMode && virtCount > 0 && canFwState != CANFW_WAITBOOT && canFwState != CANFW_FLASHING) {
+  // HTTP requests (frames pass through the RX hook) and the raw CAN logger
+  // captures traffic without a request in flight. Never during a firmware
+  // update — its task owns the bus.
+  if (canMode && (virtCount > 0 || canRawLogActive()) &&
+      canFwState != CANFW_WAITBOOT && canFwState != CANFW_FLASHING) {
     twai_message_t pumpFrame;
     for (int i = 0; i < 16 && canDriverReceive(&pumpFrame); i++) {}
   }

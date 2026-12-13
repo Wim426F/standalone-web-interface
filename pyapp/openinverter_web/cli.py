@@ -10,6 +10,7 @@ import webbrowser
 
 from . import __version__
 from .canbus import CanBus
+from .canlog_service import CanlogService
 from .device import Device
 from .flasher import Flasher
 from .server import App, make_server
@@ -116,9 +117,11 @@ def main(argv=None):
     device.flasher = flasher
     flasher.on_done = lambda: device.invalidate(drop_disk=True)  # new firmware, new DB
     bus.set_rx_hook(virtual.feed)
+    canlog = CanlogService(settings, storage, flasher)
+    bus.set_raw_tap(canlog.push)
     bus.start()
 
-    app = App(storage, settings, bus, device, virtual, flasher)
+    app = App(storage, settings, bus, device, virtual, flasher, canlog)
     try:
         httpd = make_server(app, args.host, 8998 if args.port is None else args.port)
     except OSError as e:
@@ -152,6 +155,7 @@ def main(argv=None):
         app.running = False
         httpd.server_close()
         bus.stop()
+        canlog.stop()
         if sim is not None:
             sim.stop()
         _remove_instance_marker(storage)

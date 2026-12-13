@@ -102,6 +102,7 @@ before confirming reset may therefore report a timeout even though they reset.
 | `sd status`, `sd enable 0/1`, `sd mount`, `sd unmount` | Inspect/configure/mount the SD card without formatting |
 | `sd list [OFFSET COUNT]`, `sd stat PATH`, `sd read PATH OFFSET COUNT` | List root entries, inspect and read closed files |
 | `log status`, `log start INTERVAL_MS NAME[,NAME...]`, `log stop` | Control CAN CSV recording on SD |
+| `log can start`, `log can stop`, `log can status` | Control raw CAN bus recording (RX+TX frames) to SD |
 | `log binary`, `log auto` | Start supported UART binary recording; restore original automatic policy |
 
 Integers accept decimal or explicit `0x` hexadecimal; leading zeroes remain
@@ -311,9 +312,12 @@ unmount an already mounted card.
 | `sd list [OFFSET COUNT]` | Default 0/16; OFFSET=0..100000, COUNT=1..32; JSON `files,next,more` | Root directory pagination; each entry has `path,size,directory`; no sorting/snapshot guarantee if another client changes directory |
 | `sd stat PATH` | JSON `size,modified` | Closed regular file only; last-write timestamp is a filesystem value, not guaranteed correct wall time |
 | `sd read PATH OFFSET COUNT` | OFFSET=0..file size; COUNT=1..1024 | JSON `offset,size,eof,crc32,hex`; IEEE CRC32 covers decoded bytes; final chunk can be shorter, EOF offset returns empty bytes |
-| `log status` | JSON `active,mode,auto,path,rows,read_errors,interval_ms,error` | Mode `idle`, `can_csv` or `uart_binary`; rows/errors/interval describe the CSV recorder, not binary sample counts; last path/error retained after stop |
+| `log status` | JSON `active,mode,auto,path,rows,read_errors,interval_ms,error,canlog` | Mode `idle`, `can_csv`, `uart_binary` or `can_raw`; rows/errors/interval describe the CSV recorder, not binary sample counts; last path/error retained after stop; `canlog` embeds the raw CAN logger status (`active,path,frames,bytes,drops,error`) |
 | `log start INTERVAL_MS NAME[,NAME...]` | 100..60000 ms, 1..16 known names in one token | Starts new CAN CSV file; CAN driver and mounted SD required; names restricted to alphanumeric/underscore |
-| `log stop` | Updated status or failure | Stops CAN CSV immediately and flushes/closes it; UART stop must be confirmed; suppresses automatic restart for this bridge boot |
+| `log can start` | Updated status or failure text | Starts raw CAN recording (`/canlog-…bin`, RX+TX); requires mounted SD and an idle CAN bus; refuses while a CAN firmware update owns the bus; below a 2 MiB free-space floor it deletes only its own oldest `canlog-*` files and fails only if none remain |
+| `log can stop` | Updated status or failure text | Stops raw CAN recording and clears a latched fault; flushes buffered records |
+| `log can status` | JSON | Raw logger status without affecting anything |
+| `log stop` | Updated status or failure | Stops CAN CSV immediately and flushes/closes it, stops the raw CAN logger, UART stop must be confirmed; suppresses automatic restart for this bridge boot |
 | `log binary` | Updated status or failure | Uses existing ECU UART `binarylogging` protocol at 2.25 Mbaud; requires UART mode and no Wi-Fi clients, exactly as the original logger policy |
 | `log auto` | Updated status | Requires stopped logger; restores existing automatic disconnected-Wi-Fi UART logger policy |
 
@@ -351,7 +355,8 @@ a budget overrun also stops recording. Restart explicitly after resolving it.
 Physical signals are read sequentially; virtual signals use bridge state.
 The requested interval is a best-effort minimum between sample starts; slow
 SDO replies and other main-loop work can delay it. This is not synchronized
-sampling or high-speed raw CAN capture. Flushing occurs approximately every
+sampling; for raw frame capture (RX+TX at bus rate) use `log can start` —
+see [RAW_CAN_LOG.md](RAW_CAN_LOG.md). Flushing occurs approximately every
 second and at stop; sudden power loss can lose the unflushed tail.
 
 The CSV recorder creates a new `/can-MILLIS-INDEX.csv` file, never overwrites

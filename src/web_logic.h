@@ -274,6 +274,7 @@ static const RouteRule ROUTES[] = {
   { "/update",              M_GET | M_POST,  PERM_ADMIN },
   { "/fwupdate",            M_ANY,           PERM_ADMIN },
   { "/can-fwupdate",        M_ANY,           PERM_ADMIN },
+  { "/canlog",              M_GET | M_POST,  PERM_ADMIN },  // raw CAN bus logger control
   { "/reboot",              M_ANY,           PERM_ADMIN },
 };
 static const size_t ROUTE_COUNT = sizeof(ROUTES) / sizeof(ROUTES[0]);

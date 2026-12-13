@@ -156,7 +156,7 @@ static String consoleRun(const serialcli::Words& w, bool& ok) {
            "file begin <size> <crc32>; file chunk <hex>; file finish; file abort; "
            "flash [/cli-firmware.bin]; flash-status; auth reset; "
            "sd status; sd enable <0|1>; sd mount; sd unmount; sd list [offset count]; sd stat <path>; sd read <path> <offset> <count>; "
-           "log status; log start <100..60000ms> <names>; log binary; log stop; log auto";
+           "log status; log start <100..60000ms> <names>; log binary; log can start; log can stop; log can status; log stop; log auto";
   }
   if (w.is(0, "status") && w.count == 1) {
     ok = true;

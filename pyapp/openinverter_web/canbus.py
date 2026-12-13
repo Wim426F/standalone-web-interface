@@ -38,6 +38,7 @@ class CanBus:
         self._bus = None
         self._bus_lock = threading.Lock()
         self._rx_hook = None
+        self._raw_tap = None
         self._capture = None
         self._capture_t0 = 0.0
         self._reconnect = threading.Event()
@@ -66,6 +67,12 @@ class CanBus:
 
     def set_rx_hook(self, fn):
         self._rx_hook = fn
+
+    def set_raw_tap(self, fn):
+        """fn(msg, is_tx) sees every received frame (in the pump thread) and
+        every successfully sent frame (in the sender's thread). Used by the
+        raw CAN logger; must not block or raise."""
+        self._raw_tap = fn
 
     # ---- connection handling (pump thread) ----
 
@@ -147,6 +154,12 @@ class CanBus:
                 hook(msg)
             except Exception:
                 pass
+        tap = self._raw_tap
+        if tap is not None:
+            try:
+                tap(msg, False)
+            except Exception:
+                pass
         can_id = msg.arbitration_id
         if SDO_RESPONSE_BASE <= can_id <= (SDO_RESPONSE_BASE | 0x7F):
             self.sdo_q.put(msg)
@@ -167,12 +180,18 @@ class CanBus:
         )
         try:
             bus.send(msg, timeout=0.1)
-            return True
         except Exception as e:
             self.status_msg = "%s: %s" % (type(e).__name__, e)
             self.state = "error"
             self._reconnect.set()
             return False
+        tap = self._raw_tap
+        if tap is not None:
+            try:
+                tap(msg, True)
+            except Exception:
+                pass
+        return True
 
     @staticmethod
     def _drain(q):

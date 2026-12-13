@@ -23,7 +23,7 @@ static bool configureTwai(CanSpeed speed, int txPin, int rxPin,
     .clkout_io = TWAI_IO_UNUSED,
     .bus_off_io = TWAI_IO_UNUSED,
     .tx_queue_len = 30,
-    .rx_queue_len = 30,
+    .rx_queue_len = 128,
     .alerts_enabled = TWAI_ALERT_NONE,
     .clkout_divider = 0,
     .intr_flags = 0
@@ -84,6 +84,9 @@ void canDriverStop() {
   }
 }
 
+static void (*rxHook)(const twai_message_t*) = nullptr;
+static void (*txHook)(const twai_message_t*) = nullptr;
+
 bool canDriverSend(uint32_t canId, const uint8_t* data, uint8_t len) {
   if (!driverInstalled) return false;
   if (len > 8) len = 8;
@@ -95,13 +98,17 @@ bool canDriverSend(uint32_t canId, const uint8_t* data, uint8_t len) {
   msg.rtr = 0;
   memcpy(msg.data, data, len);
 
-  return twai_transmit(&msg, pdMS_TO_TICKS(10)) == ESP_OK;
+  bool ok = twai_transmit(&msg, pdMS_TO_TICKS(10)) == ESP_OK;
+  if (ok && txHook) txHook(&msg);
+  return ok;
 }
-
-static void (*rxHook)(const twai_message_t*) = nullptr;
 
 void canDriverSetRxHook(void (*hook)(const twai_message_t*)) {
   rxHook = hook;
+}
+
+void canDriverSetTxHook(void (*hook)(const twai_message_t*)) {
+  txHook = hook;
 }
 
 bool canDriverReceive(twai_message_t* outFrame) {

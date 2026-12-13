@@ -47,5 +47,9 @@ bool canDriverReceive(twai_message_t* outFrame);
 // used for ESP-side virtual spot values
 void canDriverSetRxHook(void (*hook)(const twai_message_t*));
 
+// Hook invoked for every successfully queued transmitted frame — used by the
+// raw CAN logger (may run from any context that calls canDriverSend)
+void canDriverSetTxHook(void (*hook)(const twai_message_t*));
+
 // Check if driver is installed and running
 bool canDriverIsRunning();

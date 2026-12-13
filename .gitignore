@@ -15,3 +15,4 @@ pyapp/dist/
 pyapp/.pytest_cache/
 _site/
 __pycache__/
+.kilo/
