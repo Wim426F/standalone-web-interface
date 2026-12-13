@@ -41,11 +41,12 @@ def test_roundtrip_header_and_records(tmp_path):
     assert recs[2]["dlc"] == 0 and recs[2]["rtr"] is True and recs[2]["data"] == b""
 
 
-def test_pack_record_pads_truncates_and_wraps_ts(tmp_path):
+def test_pack_record_pads_and_truncates(tmp_path):
     buf = canlog.pack_record(2**32 + 7, 0x1FFFFFFF, b"\xAA\xBB", extended=True, tx=True)
     assert len(buf) == canlog.RECORD_SIZE
     rec = canlog.unpack_record(buf)
-    assert rec["ts_us"] == 7 and rec["dlc"] == 2 and rec["data"] == b"\xAA\xBB"
+    # u64 timestamps: values past the old 2^32 wrap point survive intact.
+    assert rec["ts_us"] == 2**32 + 7 and rec["dlc"] == 2 and rec["data"] == b"\xAA\xBB"
     assert rec["extended"] and rec["tx"] and not rec["rtr"] and rec["id"] == 0x1FFFFFFF
     # data longer than 8 bytes is truncated to dlc 8
     long_rec = canlog.unpack_record(canlog.pack_record(0, 1, bytes(range(12))))
@@ -57,39 +58,38 @@ def test_negative_ts_clamps_to_zero(tmp_path):
     assert list(iter_records(path))[0]["ts_us"] == 0
 
 
-def test_u32_wrap_reconstructed(tmp_path):
-    # Consecutive frames straddling the u32 wrap: small deltas, so the u64
-    # reconstruction crosses the boundary. (A near-full-wrap gap is
-    # indistinguishable from a backward step and gets clamped - see
-    # test_backward_step_clamps_to_previous_ts.)
+def test_timestamps_beyond_u32_survive(tmp_path):
+    # Sessions run for hours; timestamps past the old 2^32 us wrap point
+    # (~71.6 min) must round-trip exactly - no reconstruction, no clamping.
     start_ms = 1_000_000  # start_s = 1000.0
     wrap = 2**32
     path = write_log(tmp_path, [
         (1000.0 + (wrap - 16) / 1e6, 1, b"\x00", {}),
         (1000.0 + (wrap - 6) / 1e6, 2, b"\x01", {}),
         (1000.0 + (wrap + 10) / 1e6, 3, b"\x02", {}),
+        (1000.0 + 8 * 3600, 4, b"\x03", {}),  # +8 h
     ], start_ms=start_ms)
     recs = list(iter_records(path))
-    assert [r["ts_us"] for r in recs] == [wrap - 16, wrap - 6, wrap + 10]
+    assert [r["ts_us"] for r in recs] == [wrap - 16, wrap - 6, wrap + 10, 8 * 3600 * 1_000_000]
     assert recs[2]["epoch_ms"] == start_ms + (wrap + 10) // 1000
+    assert recs[3]["epoch_ms"] == start_ms + 8 * 3600 * 1000
 
 
-def test_backward_step_clamps_to_previous_ts(tmp_path):
+def test_backward_step_preserved(tmp_path):
     # The RX and TX taps stamp independently; a reordered record (stamped
-    # slightly earlier but enqueued later) must not read as a ~71.6 min wrap
-    # and shift the whole stream. Only backward steps under 1 s are clamped.
+    # slightly earlier but enqueued later) stays visible as a small backward
+    # step instead of being clamped - absolute u64 timestamps need no repair.
     path = write_log(tmp_path, [
         (START_S + 10.0, 1, b"\x01", {}),
         (START_S + 9.98, 2, b"\x02", {}),  # 20 ms backward step (reorder)
         (START_S + 12.0, 3, b"\x03", {}),
     ])
     recs = list(iter_records(path))
-    assert [r["ts_us"] for r in recs] == [10_000_000, 10_000_000, 12_000_000]
+    assert [r["ts_us"] for r in recs] == [10_000_000, 9_980_000, 12_000_000]
 
 
 def test_long_forward_gap_survives(tmp_path):
-    # A ~40 min bus silence is a real gap, not reordering: keep it intact
-    # (it is above half the wrap period but far from the clamp band).
+    # A ~40 min bus silence is a real gap: keep it intact.
     gap_us = 40 * 60 * 1_000_000
     path = write_log(tmp_path, [
         (START_S, 1, b"\x01", {}),
@@ -127,6 +127,14 @@ def test_bad_header_rejected(tmp_path):
         assert False, "expected ValueError"
     except ValueError as e:
         assert "truncated" in str(e)
+    # v1 files (32-bit timestamps, version byte 0) are rejected, not misread.
+    legacy = tmp_path / "legacy.bin"
+    legacy.write_bytes(b"OICANLOG" + b"\0" * 16 + b"\x2A\0\0\0" + b"\0" * 8)
+    try:
+        read_header(legacy)
+        assert False, "expected ValueError"
+    except ValueError as e:
+        assert "version" in str(e)
 
 
 def touch(path, when):
@@ -226,7 +234,7 @@ def test_writer_counters_and_double_open(tmp_path):
     with CanlogWriter(path, 250000, node_id=7) as w:
         w.append(1000.0, 1, b"\x01\x02")
         w.append(1000.1, 2, b"\x03")
-        assert w.frames == 2 and w.bytes == 40
+        assert w.frames == 2 and w.bytes == 48
         try:
             w.open()
             assert False, "expected RuntimeError"

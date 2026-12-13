@@ -1,7 +1,7 @@
 """Raw CAN bus logger service for the PC backend.
 
 Mirrors src/can_raw_logger.cpp on the ESP32: RX and TX taps feed a fixed
-SPSC-style ring, one writer thread appends 20-byte records to a canlog-*.bin
+SPSC-style ring, one writer thread appends 24-byte records to a canlog-*.bin
 file (identical layout, see canlog.py), and storage-full rotation deletes
 only this logger's own older canlog-* files. The status dict uses the same
 keys as the firmware's canRawLogStatusJson() so the shared frontend card

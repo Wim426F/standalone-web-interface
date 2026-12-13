@@ -5,7 +5,7 @@ binary file: `canlog-*.bin` on the SD card (ESP32 firmware) or
 `data/canlog/` next to the app data (PC backend). One shared format on both
 backends, one converter for both.
 
-Peak cost at 500 kbit/s bus load is ~3800 frames/s × 20 B ≈ 76 KB/s — well
+Peak cost at 500 kbit/s bus load is ~3800 frames/s × 24 B ≈ 91 KB/s — well
 inside what the existing UART binary logger already sustains on the same card.
 
 ## Starting and stopping
@@ -24,7 +24,7 @@ Status JSON (identical keys on both backends):
 
 ```json
 {"active": true, "path": "/canlog-2026-12-13-14-05-32_1.bin",
- "frames": 12345, "bytes": 246900, "drops": 0, "error": ""}
+ "frames": 12345, "bytes": 296280, "drops": 0, "error": ""}
 ```
 
 `frames`/`bytes` count records actually written to the file and persist after
@@ -33,7 +33,7 @@ ring buffer overflowed (newest dropped). On the ESP32 the file also appears in
 `/sdcard/list` and downloads through the normal SD file handler; the UI card
 offers a download link once the file is closed.
 
-## File format (little-endian, shared)
+## File format (little-endian, shared, format version 2)
 
 **Header — 32 bytes, written (and flushed) at file creation:**
 
@@ -43,31 +43,30 @@ offers a download link once the file is closed.
 | 8 | 8 | `startEpochMs` u64 — epoch ms at start; 0 = relative-only file |
 | 16 | 4 | `bitrate` u32 (125000/250000/500000) |
 | 20 | 4 | `nodeId` u8 + 3 reserved bytes |
-| 24 | 8 | reserved (0) |
+| 24 | 1 | format version (2 = 64-bit timestamps) |
+| 25 | 7 | reserved (0) |
 
-> **Deviation from the original spec:** the plan called for magic
-> `OICANLOG\x01` (9 bytes, version in the last byte), which cannot fit the
-> 8-byte magic field. The 8-byte `OICANLOG` magic is used and the version byte
-> dropped; bytes 24–31 are all-zero reserved.
+Files with any other version byte are rejected with a clear error — format v1
+(32-bit timestamps, version byte 0) is no longer written and no longer read.
 
-**Record — 20 bytes, appended per frame:**
+**Record — 24 bytes, appended per frame:**
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 4 | `tsUs` u32 — µs within the session, wraps at 2³² (~71.6 min) |
-| 4 | 4 | `idFlags` u32 — bits 0–28 arbitration ID, bit 29 IDE (extended), bit 30 RTR, bit 31 direction (0 = RX, 1 = TX) |
-| 8 | 2 | `dlc` u16 (0–8) |
-| 10 | 2 | pad (0) |
-| 12 | 8 | data, zero-padded to 8 bytes |
+| 0 | 8 | `tsUs` u64 — µs within the session, never wraps |
+| 8 | 4 | `idFlags` u32 — bits 0–28 arbitration ID, bit 29 IDE (extended), bit 30 RTR, bit 31 direction (0 = RX, 1 = TX) |
+| 12 | 2 | `dlc` u16 (0–8) |
+| 14 | 2 | pad (0) |
+| 16 | 8 | data, zero-padded to 8 bytes |
 
-**Timestamps.** `tsUs` is relative to session start and wraps; the converter
-reconstructs a u64 by summing consecutive deltas `(cur - prev) & 0xFFFFFFFF`
-(robust to ring drops as long as gaps stay under 71.6 min). Backward steps
-under 1 s — which can only come from the RX/TX taps stamping out of order —
-are clamped to a zero delta instead of being read as a 71.6 min wrap; longer
-forward gaps (bus silence) are kept intact. Absolute time is
-`epoch_ms = startEpochMs + tsUs // 1000`; when `startEpochMs` is 0 (no RTC on
-the ESP32, or the PC clock is the only source) only relative time is recorded.
+**Timestamps.** `tsUs` is a plain u64 count of microseconds since session start
+— it grows for ~584 000 years and needs no reconstruction. (Format v1 stored a
+u32 that wrapped every ~71.6 min and the converter rebuilt it from consecutive
+deltas with a clamp for backward steps; that machinery is gone.) A backward
+step — which can only come from the RX/TX taps stamping out of order — stays
+visible as-is. Absolute time is `epoch_ms = startEpochMs + tsUs // 1000`; when
+`startEpochMs` is 0 (no RTC on the ESP32, or the PC clock is the only source)
+only relative time is recorded.
 
 ## Storage-full rotation
 

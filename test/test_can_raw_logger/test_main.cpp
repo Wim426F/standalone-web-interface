@@ -9,9 +9,12 @@
 
 // ---------- virtual clock ----------
 static uint32_t fakeMillis = 0;
-static uint32_t fakeMicros = 0;
+static uint64_t fakeMicros = 0;
 uint32_t millis() { return fakeMillis; }
-uint32_t micros() { return fakeMicros; }
+uint32_t micros() { return (uint32_t)fakeMicros; }
+// The logger's 64-bit session clock (can_raw_logger.cpp declares it for host
+// builds): 64-bit here so tests can run past the old 2^32 us wrap point.
+uint64_t canLogStampUs() { return fakeMicros; }
 void delay(uint32_t ms) { fakeMillis += ms; }
 
 // ---------- fake SD card (defined before the .cpp, which skips its own
@@ -192,7 +195,9 @@ void test_header_and_rtc_name(void) {
   memcpy(&bitrate, bytes.data() + 16, 4);
   TEST_ASSERT_EQUAL_UINT32(500000, bitrate); // canSpeed = 2
   TEST_ASSERT_EQUAL_UINT8(42, (uint8_t)bytes[20]);
-  for (int i = 21; i < 32; i++) TEST_ASSERT_EQUAL_UINT8(0, (uint8_t)bytes[i]);
+  for (int i = 21; i < 24; i++) TEST_ASSERT_EQUAL_UINT8(0, (uint8_t)bytes[i]);
+  TEST_ASSERT_EQUAL_UINT8(2, (uint8_t)bytes[24]); // format version: 64-bit timestamps
+  for (int i = 25; i < 32; i++) TEST_ASSERT_EQUAL_UINT8(0, (uint8_t)bytes[i]);
   canRawLogStop();
 
   // Second start picks the next index and maps canSpeed 0 -> 125000.
@@ -220,52 +225,54 @@ void test_record_format(void) {
   canRawLogStop();
 
   const std::string& bytes = fakeFiles["/canlog-1.bin"]->bytes;
-  TEST_ASSERT_EQUAL_UINT(32 + 60, (unsigned)bytes.size());
+  TEST_ASSERT_EQUAL_UINT(32 + 72, (unsigned)bytes.size());
 
   // RX record at offset 32.
-  uint32_t ts;
-  memcpy(&ts, bytes.data() + 32, 4);
-  TEST_ASSERT_EQUAL_UINT32(1234, ts);
+  uint64_t ts;
+  memcpy(&ts, bytes.data() + 32, 8);
+  TEST_ASSERT_EQUAL_UINT64(1234, ts);
   uint32_t idFlags;
-  memcpy(&idFlags, bytes.data() + 36, 4);
+  memcpy(&idFlags, bytes.data() + 40, 4);
   TEST_ASSERT_EQUAL_UINT32(0x123, idFlags);
   uint16_t dlc;
-  memcpy(&dlc, bytes.data() + 40, 2);
+  memcpy(&dlc, bytes.data() + 44, 2);
   TEST_ASSERT_EQUAL_UINT16(3, dlc);
-  TEST_ASSERT_EQUAL_MEMORY(d1, bytes.data() + 44, 3);
-  TEST_ASSERT_EQUAL_UINT8(0, (uint8_t)bytes[47]); // zero padding
+  TEST_ASSERT_EQUAL_MEMORY(d1, bytes.data() + 48, 3);
+  TEST_ASSERT_EQUAL_UINT8(0, (uint8_t)bytes[51]); // zero padding
 
-  // TX record at offset 52: id | IDE | RTR | TX.
-  memcpy(&ts, bytes.data() + 52, 4);
-  TEST_ASSERT_EQUAL_UINT32(1234, ts);
-  memcpy(&idFlags, bytes.data() + 56, 4);
+  // TX record at offset 56: id | IDE | RTR | TX.
+  memcpy(&ts, bytes.data() + 56, 8);
+  TEST_ASSERT_EQUAL_UINT64(1234, ts);
+  memcpy(&idFlags, bytes.data() + 64, 4);
   TEST_ASSERT_EQUAL_UINT32(0x1ABCDEF0u | (1u << 29) | (1u << 30) | (1u << 31), idFlags);
-  memcpy(&dlc, bytes.data() + 60, 2);
+  memcpy(&dlc, bytes.data() + 68, 2);
   TEST_ASSERT_EQUAL_UINT16(1, dlc);
-  TEST_ASSERT_EQUAL_MEMORY(d2, bytes.data() + 64, 1);
+  TEST_ASSERT_EQUAL_MEMORY(d2, bytes.data() + 72, 1);
 
-  // Clamped record at offset 72: dlc 8, first 8 data bytes.
-  memcpy(&dlc, bytes.data() + 72 + 8, 2);
+  // Clamped record at offset 80: dlc 8, first 8 data bytes.
+  memcpy(&dlc, bytes.data() + 80 + 12, 2);
   TEST_ASSERT_EQUAL_UINT16(8, dlc);
-  TEST_ASSERT_EQUAL_UINT8(7, (uint8_t)bytes[72 + 12 + 7]);
+  TEST_ASSERT_EQUAL_UINT8(7, (uint8_t)bytes[80 + 16 + 7]);
 }
 
-void test_timestamp_wrap(void) {
+void test_timestamps_cross_u32_boundary(void) {
+  // The session clock is 64-bit: a session that starts just below the old
+  // 2^32 us wrap point (~71.6 min) keeps increasing timestamps across it.
   fakeMicros = 0xFFFFFFF0;
   String err;
-  TEST_ASSERT_TRUE(canRawLogStart(err)); // session origin just below the wrap
-  fakeMicros += 100;              // wraps; elapsed = 100 us
+  TEST_ASSERT_TRUE(canRawLogStart(err)); // session origin just below the old wrap
+  fakeMicros += 100;              // elapsed = 100 us, past the old wrap point
   pushRx(0x777, nullptr, 0);
   fakeMillis += 600;
   canRawLogPump();
   canRawLogStop();
   const std::string& bytes = fakeFiles["/canlog-1.bin"]->bytes;
-  TEST_ASSERT_EQUAL_UINT(32 + 20, (unsigned)bytes.size());
-  uint32_t ts;
-  memcpy(&ts, bytes.data() + 32, 4);
-  TEST_ASSERT_EQUAL_UINT32(100, ts);
+  TEST_ASSERT_EQUAL_UINT(32 + 24, (unsigned)bytes.size());
+  uint64_t ts;
+  memcpy(&ts, bytes.data() + 32, 8);
+  TEST_ASSERT_EQUAL_UINT64(100, ts);
   uint16_t dlc;
-  memcpy(&dlc, bytes.data() + 40, 2);
+  memcpy(&dlc, bytes.data() + 44, 2);
   TEST_ASSERT_EQUAL_UINT16(0, dlc);
 }
 
@@ -398,7 +405,7 @@ void test_status_json(void) {
   canRawLogPump();
   canRawLogStop();
   TEST_ASSERT_EQUAL_STRING(
-      "{\"active\":false,\"path\":\"/canlog-1.bin\",\"frames\":2,\"bytes\":40,\"drops\":0,"
+      "{\"active\":false,\"path\":\"/canlog-1.bin\",\"frames\":2,\"bytes\":48,\"drops\":0,"
       "\"error\":\"\"}",
       canRawLogStatusJson().c_str());
 }
@@ -418,7 +425,7 @@ int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_header_and_rtc_name);
   RUN_TEST(test_record_format);
-  RUN_TEST(test_timestamp_wrap);
+  RUN_TEST(test_timestamps_cross_u32_boundary);
   RUN_TEST(test_golden_fixture_byte_identical);
   RUN_TEST(test_ring_overflow);
   RUN_TEST(test_fw_busy_fault);

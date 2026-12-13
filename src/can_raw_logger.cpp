@@ -6,6 +6,7 @@
 
 #if defined(ARDUINO_ARCH_ESP32)
 #include <SD_MMC.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #endif
@@ -24,19 +25,31 @@
 static_assert((CAN_LOG_RING_RECORDS & (CAN_LOG_RING_RECORDS - 1)) == 0,
               "CAN_LOG_RING_RECORDS must be a power of two");
 
-// On-card binary format (little-endian; both targets are LE hosts):
+// On-card binary format v2 (little-endian; both targets are LE hosts):
 //   header (CANLOG_HEADER_SIZE bytes):
 //     0:8  magic "OICANLOG"
 //     8:8  session start epoch, unix ms (0 = relative timestamps only)
 //     16:4 bus bitrate (Hz)
 //     20:1 CAN node id, 21:3 reserved zero
-//     24:8 reserved zero
+//     24:1 format version (2 = 64-bit timestamps), 25:7 reserved zero
 //   record (CANLOG_RECORD_SIZE bytes):
-//     0:4  tsUs, microseconds within the session (u32, wraps at ~71.6 min)
-//     4:4  idFlags: bits 0-28 CAN id, 29 IDE, 30 RTR, 31 TX direction
-//     8:2  dlc (u16), 10:2 reserved zero
-//     12:8 frame data, zero-padded
+//     0:8  tsUs, microseconds within the session (u64, never wraps)
+//     8:4  idFlags: bits 0-28 CAN id, 29 IDE, 30 RTR, 31 TX direction
+//     12:2 dlc (u16), 14:2 reserved zero
+//     16:8 frame data, zero-padded
+// The v1 format (32-bit timestamps, wraps at ~71.6 min) is not written any
+// more; the Python reader rejects it via the version byte.
 static const char CANLOG_MAGIC[8] = {'O', 'I', 'C', 'A', 'N', 'L', 'O', 'G'};
+#define CANLOG_FORMAT_VERSION 2
+
+// Session clock in microseconds. ESP32: esp_timer_get_time() is an int64
+// counter (~292 years to wrap) and safe from any context. Host test builds
+// provide canLogStampUs() from their 64-bit fake clock.
+#if defined(ARDUINO_ARCH_ESP32)
+static inline uint64_t canLogStampUs() { return (uint64_t)esp_timer_get_time(); }
+#else
+uint64_t canLogStampUs();
+#endif
 #define CANLOG_ID_MASK 0x1FFFFFFFu
 #define CANLOG_FLAG_IDE (1u << 29)
 #define CANLOG_FLAG_RTR (1u << 30)
@@ -64,7 +77,7 @@ static bool canLogFault = false;
 static String canLogPath = "";
 static char canLogBaseName[40] = "";
 static String canLogError = "";
-static uint32_t canLogSessionUs = 0;
+static uint64_t canLogSessionUs = 0;
 static uint32_t canLogFrames = 0;
 static uint32_t canLogBytes = 0;
 static File canLogFile;
@@ -244,17 +257,17 @@ static void canRawLogTask(void* arg) {
 static void canLogPush(const twai_message_t* frame, bool tx) {
   if (!canLogActive || !frame) return;
   uint8_t rec[CANLOG_RECORD_SIZE];
-  uint32_t ts = micros() - canLogSessionUs;
+  uint64_t ts = canLogStampUs() - canLogSessionUs;
   uint16_t dlc = frame->data_length_code > 8 ? 8 : frame->data_length_code;
   uint32_t idFlags = (frame->identifier & CANLOG_ID_MASK) |
                      (frame->extd ? CANLOG_FLAG_IDE : 0) |
                      (frame->rtr ? CANLOG_FLAG_RTR : 0) |
                      (tx ? CANLOG_FLAG_TX : 0);
-  memcpy(rec, &ts, 4);
-  memcpy(rec + 4, &idFlags, 4);
-  memcpy(rec + 8, &dlc, 2);
-  memset(rec + 10, 0, 10); // pad + data area, then fill the data bytes
-  if (dlc) memcpy(rec + 12, frame->data, dlc);
+  memcpy(rec, &ts, 8);
+  memcpy(rec + 8, &idFlags, 4);
+  memcpy(rec + 12, &dlc, 2);
+  memset(rec + 14, 0, 10); // pad + data area, then fill the data bytes
+  if (dlc) memcpy(rec + 16, frame->data, dlc);
   CANLOG_LOCK();
   uint32_t head = canLogRingHead;
   uint32_t next = (head + 1) & (CAN_LOG_RING_RECORDS - 1);
@@ -341,6 +354,7 @@ bool canRawLogStart(String& err) {
     uint32_t bitrate = canSpeed == 0 ? 125000 : (canSpeed == 1 ? 250000 : 500000);
     memcpy(header + 16, &bitrate, 4);
     header[20] = (uint8_t)canNodeId; // 21:3 stay zero
+    header[24] = CANLOG_FORMAT_VERSION; // 25:7 stay zero
     if (f.write(header, CANLOG_HEADER_SIZE) != CANLOG_HEADER_SIZE) {
       f.close();
       err = "SD header write failed";
@@ -359,7 +373,7 @@ bool canRawLogStart(String& err) {
   }
 
   // Fresh session state.
-  canLogSessionUs = micros();
+  canLogSessionUs = canLogStampUs();
   canLogFrames = 0;
   canLogBytes = 0;
   canLogDrops = 0;

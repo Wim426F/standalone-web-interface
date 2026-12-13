@@ -4,29 +4,28 @@ The ESP32 firmware writes the identical layout from src/can_raw_logger.h;
 this module is the PC backend's writer plus the CSV converter
 (tools/canlog2csv.py, or `python -m openinverter_web.canlog`).
 
-File layout (little-endian):
+File layout (little-endian, format version 2):
 
   header (32 bytes, written once at file creation)
-    0   8  magic "OICANLOG" (the planned \\x01 version suffix does not fit an
-           8-byte field; the magic itself identifies format v1)
+    0   8  magic "OICANLOG"
     8   8  startEpochMs u64 - wall-clock epoch ms at start, 0 = relative-only
     16  4  bitrate u32 (125000/250000/500000)
     20  4  nodeId u8 + 3 reserved bytes
-    24  8  reserved (0)
+    24  1  format version (2 = 64-bit timestamps), 25:7 reserved (0)
 
-  record (20 bytes, appended per frame)
-    0   4  tsUs u32 - microseconds within the session, wraps at 2^32
-    4   4  idFlags u32 - bits 0-28 arbitration id, 29 IDE, 30 RTR,
+  record (24 bytes, appended per frame)
+    0   8  tsUs u64 - microseconds within the session (never wraps)
+    8   4  idFlags u32 - bits 0-28 arbitration id, 29 IDE, 30 RTR,
            31 direction (0 = RX, 1 = TX)
-    8   2  dlc u16 (0-8)
-    10  2  pad (0)
-    12  8  data, zero-padded to 8 bytes
+    12  2  dlc u16 (0-8)
+    14  2  pad (0)
+    16  8  data, zero-padded to 8 bytes
 
-tsUs wraps every ~71.6 min; iter_records() rebuilds a u64 by summing
-consecutive deltas (robust to ring-buffer drops while gaps stay under one
-wrap period; backward steps under 1 s from tap reordering are clamped to
-zero delta). Storage-full rotation deletes only this logger's own
-canlog-*.bin files, oldest first - never any other file.
+tsUs is a plain u64: sessions of any length keep increasing timestamps (the
+v1 format stored a u32 that wrapped every ~71.6 min and needed delta
+reconstruction; read_header() rejects v1 files). Storage-full rotation
+deletes only this logger's own canlog-*.bin files, oldest first - never any
+other file.
 """
 
 import argparse
@@ -37,10 +36,11 @@ import sys
 from pathlib import Path
 
 MAGIC = b"OICANLOG"
+FORMAT_VERSION = 2
 HEADER_SIZE = 32
-RECORD_SIZE = 20
-HEADER_FMT = "<8sQI4s4s4s"
-RECORD_FMT = "<IIHH8s"
+RECORD_SIZE = 24
+HEADER_FMT = "<8sQI4sB7s"
+RECORD_FMT = "<QIHH8s"
 ID_MASK = 0x1FFF_FFFF
 FLAG_IDE = 1 << 29
 FLAG_RTR = 1 << 30
@@ -51,7 +51,8 @@ CANLOG_FLOOR_BYTES = 2 * 1024 * 1024
 
 def pack_header(start_epoch_ms, bitrate, node_id=0):
     return struct.pack(HEADER_FMT, MAGIC, int(start_epoch_ms), int(bitrate),
-                       bytes([int(node_id) & 0xFF, 0, 0, 0]), b"\0\0\0\0", b"\0\0\0\0")
+                       bytes([int(node_id) & 0xFF, 0, 0, 0]), FORMAT_VERSION,
+                       b"\0" * 7)
 
 
 def read_header(path):
@@ -59,9 +60,12 @@ def read_header(path):
         buf = f.read(HEADER_SIZE)
     if len(buf) < HEADER_SIZE:
         raise ValueError("not a canlog file: header truncated")
-    magic, start_epoch_ms, bitrate, node, _r1, _r2 = struct.unpack(HEADER_FMT, buf)
+    magic, start_epoch_ms, bitrate, node, version, _r = struct.unpack(HEADER_FMT, buf)
     if magic != MAGIC:
         raise ValueError("not a canlog file: bad magic")
+    if version != FORMAT_VERSION:
+        raise ValueError("not a canlog file: unsupported format version %d "
+                         "(expected %d with 64-bit timestamps)" % (version, FORMAT_VERSION))
     return {"start_epoch_ms": start_epoch_ms, "bitrate": bitrate, "node_id": node[0]}
 
 
@@ -75,7 +79,7 @@ def pack_record(ts_us, arbitration_id, data, extended=False, remote=False, tx=Fa
         flags |= FLAG_RTR
     if tx:
         flags |= FLAG_TX
-    return struct.pack(RECORD_FMT, int(ts_us) & 0xFFFFFFFF, flags, dlc, 0,
+    return struct.pack(RECORD_FMT, int(ts_us), flags, dlc, 0,
                        data[:dlc].ljust(8, b"\0"))
 
 
@@ -93,7 +97,7 @@ def unpack_record(buf):
 
 
 class CanlogWriter:
-    """Append-only raw CAN log file: header at open, 20-byte records, rotation.
+    """Append-only raw CAN log file: header at open, 24-byte records, rotation.
 
     append() takes the frame timestamp in epoch seconds; tsUs is measured
     from start_epoch_ms (frames arriving earlier clamp to 0). OSError from
@@ -198,13 +202,12 @@ def rotate_canlogs(directory, floor_bytes, keep=None):
 
 
 def iter_records(path):
-    """Yield one dict per record, rebuilding the u64 session timestamp from
-    consecutive u32 deltas. Backward steps under 1 s (tap reordering) clamp
-    to a zero delta; a torn trailing record ends the stream."""
+    """Yield one dict per record. Timestamps are absolute u64 microseconds
+    within the session - no wrap reconstruction needed; a backward step (the
+    RX and TX taps stamp independently) stays visible as-is. A torn trailing
+    record ends the stream."""
     header = read_header(path)
     base_ms = header["start_epoch_ms"]
-    ts64 = 0
-    first = True
     with open(path, "rb") as f:
         f.seek(HEADER_SIZE)
         while True:
@@ -212,21 +215,7 @@ def iter_records(path):
             if len(buf) < RECORD_SIZE:
                 break
             rec = unpack_record(buf)
-            if first:
-                ts64 = rec["ts_us"]
-                first = False
-            else:
-                delta = (rec["ts_us"] - ts64) & 0xFFFFFFFF
-                # A delta within 1 s below the wrap period is a backward step
-                # (the RX and TX taps stamp independently), not a real gap:
-                # clamp it so one reordered record cannot shift the whole
-                # stream by ~71.6 min. Forward gaps - including bus silences
-                # spanning whole wrap periods - stay intact.
-                if delta > 0xFFFF_FFFF - 1_000_000:
-                    delta = 0
-                ts64 += delta
-            rec["ts_us"] = ts64
-            rec["epoch_ms"] = base_ms + ts64 // 1000 if base_ms else None
+            rec["epoch_ms"] = base_ms + rec["ts_us"] // 1000 if base_ms else None
             yield rec
 
 

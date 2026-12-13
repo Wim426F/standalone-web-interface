@@ -352,7 +352,7 @@ local = Path.cwd() / (Path(rec["path"]).name)
 artifact = cli.download(rec["path"], local)
 ```
 
-The 20-byte-per-frame binary file (32-byte header with start epoch, bitrate and
+The 24-byte-per-frame binary file (32-byte header with start epoch, bitrate and
 node id) is identical to the PC backend's format; convert with
 `python tools/canlog2csv.py FILE -o OUT.csv`. Below a 2 MiB free-space floor
 the logger deletes only its own oldest `canlog-*` files and refuses to start

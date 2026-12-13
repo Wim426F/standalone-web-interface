@@ -14,8 +14,8 @@
 // Ring capacity in records. Override with -D CAN_LOG_RING_RECORDS=N.
 // Classic ESP32 targets keep the static DRAM region tiny (~124 KB total,
 // the WiFi/BT stacks reserve most of it), so the ring shrinks to 1024
-// records (20 KiB, ~270 ms at the 3800 fps peak). S3 and host builds keep
-// the full 4096 (80 KiB).
+// records (24 KiB, ~270 ms at the 3800 fps peak). S3 and host builds keep
+// the full 4096 (96 KiB).
 #ifndef CAN_LOG_RING_RECORDS
 #if defined(ARDUINO_ARCH_ESP32) && !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(BOARD_HAS_PSRAM)
 #define CAN_LOG_RING_RECORDS 1024
@@ -25,7 +25,7 @@
 #endif
 
 #define CANLOG_HEADER_SIZE 32
-#define CANLOG_RECORD_SIZE 20
+#define CANLOG_RECORD_SIZE 24
 #define CANLOG_FLOOR_BYTES (2 * 1024 * 1024)
 
 // Sketch-provided seams (implemented in the .ino so this module stays

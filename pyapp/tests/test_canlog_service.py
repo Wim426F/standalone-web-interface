@@ -64,7 +64,7 @@ def test_start_stop_status_roundtrip(rig):
     ok, _ = svc.stop()
     assert ok
     st = svc.status()
-    assert st["active"] is False and st["frames"] >= 2 and st["bytes"] == st["frames"] * 20
+    assert st["active"] is False and st["frames"] >= 2 and st["bytes"] == st["frames"] * 24
     assert Path(st["path"]).is_file()
 
     recs = list(iter_records(st["path"]))
