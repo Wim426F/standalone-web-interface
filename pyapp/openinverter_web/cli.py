@@ -19,23 +19,31 @@ from .storage import Storage, frontend_dir
 from .virtualvals import VirtualValues
 
 
-def _warn_if_already_running(storage):
-    """A second instance racing the first for the same CAN adapter is the
-    single most confusing failure mode here (looks like a broken adapter,
-    is actually just 'Access is denied' on the port) — so a lightweight,
-    non-blocking heads-up beats a cryptic connection error."""
+def _live_instance(storage):
+    """Return (host, port, started) of a live instance, or None when the
+    marker is missing, stale, or nothing answers there."""
     try:
         data = json.loads(storage.instance_marker_path.read_text(encoding="utf-8"))
         host, port = data.get("host"), data.get("port")
         probe_host = "127.0.0.1" if not host or host == "0.0.0.0" else host
         with urllib.request.urlopen("http://%s:%d/version" % (probe_host, port), timeout=0.5):
             pass
+        return probe_host, port, data.get("started", "?")
     except Exception:
-        return  # no marker, stale marker, or nothing answering there
-    print("NOTE: another openinverter-web instance looks like it's already running at "
-          "http://%s:%d/ (started %s)." % (probe_host, port, data.get("started", "?")))
-    print("      If that's not intentional, use that one instead of starting a second -")
-    print("      two instances fighting over the same CAN adapter causes 'Access is denied'.")
+        return None
+
+
+def _warn_if_already_running(storage):
+    """A second instance racing the first for the same CAN adapter is the
+    single most confusing failure mode here (looks like a broken adapter,
+    is actually just 'Access is denied' on the port) — so a lightweight,
+    non-blocking heads-up beats a cryptic connection error."""
+    live = _live_instance(storage)
+    if live:
+        print("NOTE: another openinverter-web instance looks like it's already running at "
+              "http://%s:%d/ (started %s)." % (live[0], live[1], live[2]))
+        print("      If that's not intentional, use that one instead of starting a second -")
+        print("      two instances fighting over the same CAN adapter causes 'Access is denied'.")
 
 
 def _write_instance_marker(storage, host, port):
@@ -77,7 +85,16 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     storage = Storage(args.data_dir)
-    _warn_if_already_running(storage)
+    live = _live_instance(storage)
+    if live and args.port is None and not args.simulate:
+        url = "http://%s:%d/" % (live[0], live[1])
+        print("openinverter-web is already running at %s (started %s) - opening it instead."
+              % (url, live[2]))
+        if not args.no_browser:
+            webbrowser.open(url)
+        raise SystemExit(0)
+    if live:
+        _warn_if_already_running(storage)
     settings = Settings(storage)
     changed = False
     if args.interface is not None:

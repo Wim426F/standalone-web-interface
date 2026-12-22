@@ -1,9 +1,12 @@
-"""The startup heads-up when another instance already holds the data dir."""
+"""Startup single-instance behavior: heads-up, and reusing a live instance."""
 
 import http.server
 import threading
+import webbrowser
 
-from openinverter_web.cli import _warn_if_already_running, _write_instance_marker, _remove_instance_marker
+import pytest
+
+from openinverter_web.cli import _warn_if_already_running, _write_instance_marker, _remove_instance_marker, main
 from openinverter_web.storage import Storage
 
 
@@ -49,3 +52,36 @@ def test_remove_marker_is_idempotent(tmp_path):
     assert storage.instance_marker_path.exists()
     _remove_instance_marker(storage)
     assert not storage.instance_marker_path.exists()
+
+
+def test_main_reuses_running_instance(tmp_path, capsys):
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        data_dir = tmp_path / "appdata"
+        _write_instance_marker(Storage(data_dir), "127.0.0.1", port)
+        with pytest.raises(SystemExit) as exc:
+            main(["--data-dir", str(data_dir), "--no-browser"])
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        assert "already running" in out and "http://127.0.0.1:%d/" % port in out
+    finally:
+        httpd.shutdown()
+
+
+def test_main_opens_browser_at_running_instance(tmp_path, capsys, monkeypatch):
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    opened = []
+    monkeypatch.setattr(webbrowser, "open", opened.append)
+    try:
+        data_dir = tmp_path / "appdata"
+        _write_instance_marker(Storage(data_dir), "127.0.0.1", port)
+        with pytest.raises(SystemExit) as exc:
+            main(["--data-dir", str(data_dir)])
+        assert exc.value.code == 0
+        assert opened == ["http://127.0.0.1:%d/" % port]
+    finally:
+        httpd.shutdown()

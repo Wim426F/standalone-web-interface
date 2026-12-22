@@ -4228,7 +4228,7 @@ const Settings = () => {
     (canMode && (canSpeed !== savedCan.speed || canRxPin !== savedCan.rx || canTxPin !== savedCan.tx ||
       canPwrPin !== savedCan.pwr || canPwrInv !== savedCan.pwrInv || canEnPin !== savedCan.en || canEnInv !== savedCan.enInv ||
       canLedPin !== savedCan.led || canLedInv !== savedCan.ledInv)) ||
-    uartRxPin !== savedCan.uartRx || uartTxPin !== savedCan.uartTx;
+    uartRxPin !== savedCan.uartRx || uartTxPin !== savedCan.uartTx);
   const scanReady = savedCan.mode && !canDirty;
   // Board presets fill the CAN pins in one go; only offer those built for this
   // chip (ESP32 vs ESP32-S3 have different valid GPIOs)
